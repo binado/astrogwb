@@ -31,9 +31,10 @@ class BackgroundDraw(NamedTuple):
     frequencies
         The frequency grid in Hz, ``(F,)``.
     pair_spectral_density
-        Pair spectra :math:`Y_{ab}` in :math:`\\mathrm{Hz}^{-1}`, with shape
-        ``(pairs, frequencies)``. The pair axis follows
-        :func:`~astrogwb.detector.network_pairs`.
+        Pair cross powers :math:`Y_{ab}` in :math:`\\mathrm{Hz}^{-1}`, shaped
+        ``(pairs, frequencies)`` in :func:`~astrogwb.detector.network_pairs` order.
+        For an isotropic background, the mean is :math:`\\gamma_{ab} S_h`,
+        with :math:`\\gamma_{ab}` the normalized overlap reduction function.
     segment_counts
         The number of events in each segment, ``(num_segments,)``. The
         projection of :func:`project_background` has one entry for the whole

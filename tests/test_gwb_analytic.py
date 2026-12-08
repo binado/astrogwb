@@ -15,8 +15,10 @@ from tolerances import assert_close, assert_converges
 from astrogwb.background import (
     JointMassFunction,
     PopulationFunction,
-    analytic_spectral_density_from_mass_moments,
     inspiral_spectral_density,
+)
+from astrogwb.background.analytic import (
+    analytic_spectral_density_from_mass_moments,
     precompute_cumulative_mass_moments,
     uniform_prior_mass_moments,
 )

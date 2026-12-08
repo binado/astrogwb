@@ -19,26 +19,22 @@ Pass that mapping directly to detector-network
 calculations. Array rows follow :func:`~astrogwb.detector.network_pairs`,
 regardless of the mapping's insertion order.
 
-Use :func:`~astrogwb.detector.map_over_pairs` to evaluate a custom observable
-and keep its detector-pair keys.
+Use the network overlap reduction function to compute one row per detector
+pair. Use ``network_pairs`` to look up a row by name.
 
 .. code-block:: python
 
    import numpy as np
    from astrogwb.detector import (
-       isotropic_overlap_reduction_function,
        load_detector,
-       map_over_pairs,
+       network_overlap_reduction_function,
+       network_pairs,
    )
 
    frequencies = np.arange(10.0, 101.0)
    network = {name: load_detector(name) for name in ("V1", "H1", "L1")}
-   overlaps = map_over_pairs(
-       lambda first, second: isotropic_overlap_reduction_function(
-           frequencies, first, second
-       ),
-       network,
-   )
+   overlaps = network_overlap_reduction_function(frequencies, network)
+   hanford_livingston = overlaps[network_pairs(network).index(("H1", "L1"))]
 
 .. autosummary::
    :toctree: generated/
@@ -54,13 +50,11 @@ and keep its detector-pair keys.
    ~detector.load_detectors_from_file
    ~detector.load_sensitivity
    ~detector.load_sensitivity_map
-   ~detector.map_over_pairs
    ~detector.network_overlap_reduction_function
    ~detector.network_pairs
    ~detector.point_source_overlap_reduction_function
    ~detector.pair_cross_power_std
    ~detector.pair_response
-   ~detector.pair_weights
    ~detector.register_detector
 
 Advanced response and noise calculations
@@ -75,7 +69,6 @@ Advanced response and noise calculations
    ~detector.align_detector
    ~detector.relative_orientation
    ~detector.network_cross_power_std
-   ~detector.resolve_psd_path
 
 .. autodata:: astrogwb.detector.NORMALIZED_ORF_SCALE
 

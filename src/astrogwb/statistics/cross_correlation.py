@@ -12,7 +12,8 @@ import numpy as np
 from jax.typing import ArrayLike
 from numpy.typing import NDArray
 
-from astrogwb.detector import Network, network_overlap_reduction_function, pair_weights
+from astrogwb.detector import Network, network_overlap_reduction_function
+from astrogwb.detector.effective_psd import pair_weights
 
 __all__ = ["cross_correlation_estimator"]
 
@@ -41,7 +42,9 @@ def cross_correlation_estimator(
     Parameters
     ----------
     pair_spectral_density
-        The pair spectra :math:`Y_{ab}`, ``(..., P, F)``.
+        The pair cross powers :math:`Y_{ab}`, for example
+        :attr:`~astrogwb.background.simulation.BackgroundDraw.pair_spectral_density`,
+        ``(..., P, F)``.
     frequencies
         The frequency grid in Hz, ``(F,)``.
     network

@@ -2,7 +2,6 @@ from .config import (
     Network,
     load_detector,
     load_detectors_from_file,
-    map_over_pairs,
     network_pairs,
     register_detector,
     select_network,
@@ -11,7 +10,6 @@ from .effective_psd import (
     effective_psd,
     network_cross_power_std,
     pair_cross_power_std,
-    pair_weights,
 )
 from .geometry import Detector, DetectorGeometry
 from .overlap import (
@@ -24,7 +22,6 @@ from .overlap import (
     relative_orientation,
     stokes_cross_power,
 )
-from .psd import resolve_psd_path
 from .response import (
     generalized_overlap_reduction_function,
     pair_response,
@@ -50,17 +47,14 @@ __all__ = [
     "load_detectors_from_file",
     "load_sensitivity",
     "load_sensitivity_map",
-    "map_over_pairs",
     "network_cross_power_std",
     "network_overlap_reduction_function",
     "network_pairs",
     "pair_cross_power_std",
     "pair_response",
-    "pair_weights",
     "point_source_overlap_reduction_function",
     "register_detector",
     "relative_orientation",
-    "resolve_psd_path",
     "select_network",
     "stokes_cross_power",
 ]

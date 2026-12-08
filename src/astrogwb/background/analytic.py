@@ -5,7 +5,7 @@ The one-sided strain spectral density of Eqs. 2, 3 and 9 of Cousins et al.,
 population ``p(m1, m2)``. The mass-ratio integral is evaluated on a fixed
 total-mass grid and cumulatively integrated in ``M``, so the mass part is
 precomputed independently of redshift and cosmology. For a uniform mass density
-both integrals are elementary (``uniform_prior_mass_moments``).
+both integrals are elementary.
 
 The cutoff coefficient ``alpha`` is dimensionless and shares the convention of
 :func:`astrogwb.waveform.termination_frequency`: a binary of source-frame total
@@ -496,9 +496,7 @@ def inspiral_spectral_density(
     This convenience API performs both stages in one call: it tabulates the
     cumulative mass moment, interpolates it at the frequency-redshift cutoffs,
     and contracts those fixed mass moments with the redshift-dependent merger
-    rate and cosmology. When the mass population is fixed during MCMC, use
-    :func:`precompute_cumulative_mass_moments` and
-    :func:`analytic_spectral_density_from_mass_moments` separately instead.
+    rate and cosmology.
 
     Parameters
     ----------

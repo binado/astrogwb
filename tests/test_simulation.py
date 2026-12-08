@@ -86,6 +86,15 @@ def test_a_file_round_trips_the_draw_and_its_config(
     )
 
 
+def test_pair_spectral_density_has_one_row_per_pair_and_frequency(
+    draw: BackgroundDraw,
+) -> None:
+    assert draw.pair_spectral_density.shape == (
+        len(network_pairs(_config().network)),
+        len(draw.frequencies),
+    )
+
+
 def test_file_has_single_network_layout(written: Path) -> None:
     with h5py.File(written, "r") as file:
         assert set(file) == {"frequencies", "segment_counts", "pair_spectral_density"}
