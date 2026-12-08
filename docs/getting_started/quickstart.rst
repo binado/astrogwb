@@ -74,8 +74,8 @@ Simulate and predict
 
 The simulation returns one row of cross powers per detector pair, ordered
 by ``network_pairs(network)``. For a predicted strain spectral density
-:math:`S_h(f)`, the mean pair cross power is :math:`\\gamma_{ab}(f) S_h(f)`,
-where :math:`\\gamma_{ab}` is the normalized overlap reduction function.
+:math:`S_h(f)`, the mean pair cross power is :math:`\gamma_{ab}(f) S_h(f)`,
+where :math:`\gamma_{ab}` is the normalized overlap reduction function.
 ``cross_correlation_estimator()`` can combine the rows into one network
 spectrum. The likelihoods below use the individual pair rows.
 
@@ -98,7 +98,7 @@ spectrum. The likelihoods below use the individual pair rows.
        segment_duration=segment_duration,
        simulate_detector_noise=True,
    )
-   observed = dict(zip(network_pairs(network), draw.pair_cross_power, strict=True))
+   observed = dict(zip(network_pairs(network), draw.pair_spectral_density, strict=True))
 
    # Redshift rescaling can query the reference waveforms above the observed band.
    reference_waveform = waveform.model_copy(update={"maximum_frequency": 100.0})

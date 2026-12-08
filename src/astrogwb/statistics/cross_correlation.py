@@ -42,7 +42,9 @@ def cross_correlation_estimator(
     Parameters
     ----------
     pair_spectral_density
-        The pair spectra :math:`Y_{ab}`, ``(..., P, F)``.
+        The pair cross powers :math:`Y_{ab}`, for example
+        :attr:`~astrogwb.background.simulation.BackgroundDraw.pair_spectral_density`,
+        ``(..., P, F)``.
     frequencies
         The frequency grid in Hz, ``(F,)``.
     network
