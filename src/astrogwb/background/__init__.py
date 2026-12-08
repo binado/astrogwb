@@ -3,10 +3,7 @@ from __future__ import annotations
 from astrogwb.background.analytic import (
     JointMassFunction,
     PopulationFunction,
-    analytic_spectral_density_from_mass_moments,
     inspiral_spectral_density,
-    precompute_cumulative_mass_moments,
-    uniform_prior_mass_moments,
 )
 from astrogwb.background.snr import (
     spectral_snr,
@@ -24,16 +21,13 @@ from astrogwb.background.spectral import (
 __all__ = [
     "JointMassFunction",
     "PopulationFunction",
-    "analytic_spectral_density_from_mass_moments",
     "characteristic_noise",
     "characteristic_strain",
     "inspiral_spectral_density",
     "omega_gw_from_spectral_density",
-    "precompute_cumulative_mass_moments",
     "spectral_density_from_omega_gw",
     "spectral_snr",
     "spectral_snr_squared",
     "spectral_snr_squared_per_bin",
     "spectral_snr_squared_per_log_frequency",
-    "uniform_prior_mass_moments",
 ]

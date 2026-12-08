@@ -16,12 +16,12 @@ from tolerances import assert_close
 
 from astrogwb.detector import (
     load_detector,
-    map_over_pairs,
     network_pairs,
     pair_response,
     point_source_overlap_reduction_function,
     stokes_cross_power,
 )
+from astrogwb.detector.config import map_over_pairs
 from astrogwb.utils import stack_pairs
 from astrogwb.waveform import quadrupolar_stokes_factors
 

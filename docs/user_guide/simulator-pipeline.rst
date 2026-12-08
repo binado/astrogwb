@@ -23,7 +23,7 @@ Python.
    )
    pairs = network_pairs(hl)
    counts = draw.segment_counts
-   pair_spectra = draw.pair_spectral_density  # (detector pairs, frequencies)
+   pair_cross_power = draw.pair_cross_power  # (detector pairs, frequencies)
 
 The pool supplies the waveform inputs (including source-frame masses, redshift,
 luminosity distance in Mpc, inclination and coalescence phase) and the projection angles

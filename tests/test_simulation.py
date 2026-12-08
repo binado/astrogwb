@@ -81,9 +81,8 @@ def test_a_file_round_trips_the_draw_and_its_config(
     assert config == _config()
     np.testing.assert_array_equal(reopened.frequencies, draw.frequencies)
     np.testing.assert_array_equal(reopened.segment_counts, draw.segment_counts)
-    np.testing.assert_array_equal(
-        reopened.pair_spectral_density, draw.pair_spectral_density
-    )
+    np.testing.assert_array_equal(reopened.pair_cross_power, draw.pair_cross_power)
+    assert reopened.pair_cross_power is reopened.pair_spectral_density
 
 
 def test_file_has_single_network_layout(written: Path) -> None:

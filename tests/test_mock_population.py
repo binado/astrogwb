@@ -20,7 +20,7 @@ from astrogwb_mock_population import (
 from reference_population import reference_merger_rate_distance_and_logprob
 from tolerances import assert_close
 
-from astrogwb.background import (
+from astrogwb.background.analytic import (
     analytic_spectral_density_from_mass_moments,
     uniform_prior_mass_moments,
 )

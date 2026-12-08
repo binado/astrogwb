@@ -30,10 +30,13 @@ class BackgroundDraw(NamedTuple):
     ----------
     frequencies
         The frequency grid in Hz, ``(F,)``.
+    pair_cross_power
+        Pair cross powers :math:`Y_{ab}` in :math:`\\mathrm{Hz}^{-1}`, shaped
+        ``(pairs, frequencies)`` in :func:`~astrogwb.detector.network_pairs` order.
+        For an isotropic background, the mean is :math:`\\gamma_{ab} S_h`,
+        with :math:`\\gamma_{ab}` the normalized overlap reduction function.
     pair_spectral_density
-        Pair spectra :math:`Y_{ab}` in :math:`\\mathrm{Hz}^{-1}`, with shape
-        ``(pairs, frequencies)``. The pair axis follows
-        :func:`~astrogwb.detector.network_pairs`.
+        The tuple field backing ``pair_cross_power``.
     segment_counts
         The number of events in each segment, ``(num_segments,)``. The
         projection of :func:`project_background` has one entry for the whole
@@ -43,6 +46,11 @@ class BackgroundDraw(NamedTuple):
     frequencies: NDArray[np.float64]
     pair_spectral_density: NDArray[np.float64]
     segment_counts: NDArray[np.int64]
+
+    @property
+    def pair_cross_power(self) -> NDArray[np.float64]:
+        """Realized cross power for each detector pair and frequency."""
+        return self.pair_spectral_density
 
     def write(
         self,
