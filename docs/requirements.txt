@@ -1,2 +1,2 @@
 sphinx>=9.1.1,<10
-pydata-sphinx-theme>=0.16,<0.22
+pydata-sphinx-theme>=0.24.0,<0.25
