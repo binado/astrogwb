@@ -139,7 +139,7 @@ def network(pair_leaves: dict[str, Any]) -> _Network:
 @pytest.fixture(scope="module")
 def orfs(network: _Network, response_draws: jax.Array) -> dict[StokesPair, jax.Array]:
     """Four generalized ORFs, each the moment of a disjoint quarter of the draws."""
-    flat = np.reshape(np.asarray(response_draws), (NUM_DRAWS, -1))
+    flat = np.reshape(np.asarray(response_draws, dtype=float), (NUM_DRAWS, -1))
     pairs: tuple[StokesPair, ...] = ("II", "QQ", "UU", "VV")
     return {
         pair: network.restrict(
@@ -686,7 +686,9 @@ def test_generalized_orf_diagonal_component_is_symmetric_positive_semidefinite(
     orfs = generalized_overlap_reduction_function(
         jax.random.key(5), 200, RESPONSE_FREQUENCIES, triangle
     )
-    matrix = np.reshape(np.asarray(orfs[pair]), (3 * RESPONSE_FREQUENCIES.size,) * 2)
+    matrix = np.reshape(
+        np.asarray(orfs[pair], dtype=float), (3 * RESPONSE_FREQUENCIES.size,) * 2
+    )
     eigenvalues = np.linalg.eigvalsh(matrix)
 
     assert orfs[pair].shape == (3, RESPONSE_FREQUENCIES.size) * 2
