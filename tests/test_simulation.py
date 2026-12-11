@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
 from pathlib import Path
 from types import MappingProxyType
@@ -165,6 +166,16 @@ def test_a_file_of_an_unsupported_format_is_refused(
 
     with pytest.raises(ValueError, match=f"format_version {format_version}"):
         BackgroundDraw.read(stale)
+
+
+@pytest.mark.parametrize("format_version", [None, 1, 99])
+def test_read_attrs_refuses_an_unsupported_format_naming_the_file(
+    written: Path, tmp_path: Path, format_version: int | None
+) -> None:
+    stale = _edited(written, tmp_path, format_version=format_version)
+
+    with pytest.raises(ValueError, match=re.escape(str(stale))):
+        BackgroundDraw.read_attrs(stale)
 
 
 def test_extra_attrs_are_written_with_the_file_and_read_back(

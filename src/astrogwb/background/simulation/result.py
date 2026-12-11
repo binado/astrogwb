@@ -172,7 +172,10 @@ class BackgroundDraw(NamedTuple):
             As for :meth:`read`, if the file's format is not readable.
         """
         with h5py.File(path, "r") as file:
-            _check_format(file.attrs)
+            try:
+                _check_format(file.attrs)
+            except ValueError as error:
+                raise ValueError(f"{path}: {error}") from error
             return {
                 name: value.item() if isinstance(value, np.generic) else value
                 for name, value in file.attrs.items()
