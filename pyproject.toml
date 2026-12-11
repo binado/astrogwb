@@ -40,8 +40,8 @@ astrogwb = "astrogwb.cli:main"
 [project.optional-dependencies]
 cuda = ["jax[cuda12]>=0.11.0"]
 cuda13 = ["jax[cuda13]>=0.11.0"]
-# HDF5 catalog serialization is opt-in and the published wheel stays lean.
-io = ["h5py>=3.15"]
+# HDF5 serialization is opt-in.
+io = ["h5py>=3.15", "h5t>=0.5.0"]
 # The `astrogwb` command line: simulator stages written to disk.
 cli = ["astrogwb[io]"]
 

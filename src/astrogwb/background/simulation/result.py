@@ -5,14 +5,17 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
+import h5t
 import numpy as np
+from jaxtyping import Shaped
 from numpy.typing import NDArray
+from pydantic import field_validator
 
 from astrogwb import __version__
 from astrogwb.background.simulation.config import SimulationConfig
-from astrogwb.utils.io import atomic_h5, h5py
+from astrogwb.utils.io import atomic_path, h5py
 
 __all__ = ["BackgroundDraw"]
 
@@ -21,6 +24,18 @@ _FORMAT_VERSION = 2
 
 #: Root attributes :meth:`BackgroundDraw.write` owns.
 _RESERVED_ATTRS = frozenset({"metadata", "version", "format_version"})
+
+
+class _BackgroundFile(h5t.Group):
+    frequencies: Shaped[np.ndarray, "frequencies"]  # noqa: F821, UP037
+    pair_spectral_density: Shaped[np.ndarray, "pairs frequencies"]
+    segment_counts: Shaped[np.ndarray, "segments"]  # noqa: F821, UP037
+
+    @field_validator("attrs")
+    @classmethod
+    def _validate_format(cls, attrs: Mapping[str, Any]) -> Mapping[str, Any]:
+        _check_format(attrs)
+        return attrs
 
 
 class BackgroundDraw(NamedTuple):
@@ -78,23 +93,29 @@ class BackgroundDraw(NamedTuple):
         Raises
         ------
         ValueError
-            If ``attrs`` uses a reserved key (``metadata``, ``version`` or
-            ``format_version``). Nothing is written.
+            If the arrays have incompatible shapes, or if ``attrs`` contains a
+            value HDF5 cannot store or uses a reserved key (``metadata``,
+            ``version`` or ``format_version``).
         """
         clashes = sorted(_RESERVED_ATTRS.intersection(attrs))
         if clashes:
             raise ValueError(f"attrs may not use the reserved keys {clashes}")
-        with atomic_h5(path) as file:
-            file.attrs["metadata"] = json.dumps(config.to_metadata())
-            file.attrs["version"] = __version__
-            file.attrs["format_version"] = _FORMAT_VERSION
-            for name, value in attrs.items():
-                file.attrs[name] = value
-            file.create_dataset("frequencies", data=self.frequencies)
-            file.create_dataset("segment_counts", data=self.segment_counts)
-            file.create_dataset(
-                "pair_spectral_density", data=self.pair_spectral_density
-            )
+        file = _BackgroundFile(
+            attrs={
+                "metadata": json.dumps(config.to_metadata()),
+                "version": __version__,
+                "format_version": _FORMAT_VERSION,
+                **attrs,
+            },
+            frequencies=np.asarray(self.frequencies),
+            pair_spectral_density=np.asarray(self.pair_spectral_density),
+            segment_counts=np.asarray(self.segment_counts),
+        )
+        with atomic_path(path) as staging:
+            try:
+                file.model_dump_hdf5(staging, mode="w")
+            except h5t.ValidationError as error:
+                raise ValueError(f"{path}: {error}") from error
         return Path(path)
 
     @classmethod
@@ -116,16 +137,18 @@ class BackgroundDraw(NamedTuple):
         Raises
         ------
         ValueError
-            If the file's ``format_version`` is missing or unsupported.
+            If the file has an invalid layout or an unsupported format version.
         """
-        with h5py.File(path, "r") as file:
-            _check_format(path, file.attrs)
-            config = SimulationConfig.from_metadata(json.loads(file.attrs["metadata"]))
-            draw = cls(
-                np.asarray(file["frequencies"][()], dtype=np.float64),
-                np.asarray(file["pair_spectral_density"][()], dtype=np.float64),
-                np.asarray(file["segment_counts"][()], dtype=np.int64),
-            )
+        try:
+            file = _BackgroundFile.model_validate_hdf5(path)
+        except h5t.ValidationError as error:
+            raise ValueError(f"{path}: {error}") from error
+        config = SimulationConfig.from_metadata(json.loads(file.attrs["metadata"]))
+        draw = cls(
+            np.asarray(file.frequencies, dtype=np.float64),
+            np.asarray(file.pair_spectral_density, dtype=np.float64),
+            np.asarray(file.segment_counts, dtype=np.int64),
+        )
         return draw, config
 
     @staticmethod
@@ -149,7 +172,7 @@ class BackgroundDraw(NamedTuple):
             As for :meth:`read`, if the file's format is not readable.
         """
         with h5py.File(path, "r") as file:
-            _check_format(path, file.attrs)
+            _check_format(file.attrs)
             return {
                 name: value.item() if isinstance(value, np.generic) else value
                 for name, value in file.attrs.items()
@@ -157,14 +180,14 @@ class BackgroundDraw(NamedTuple):
             }
 
 
-def _check_format(path: str | Path, attrs: Mapping[str, object]) -> None:
+def _check_format(attrs: Mapping[str, object]) -> None:
     """Raise unless the file's layout is one this version can read."""
     version = attrs.get("version")
     format_version = attrs.get("format_version")
     if format_version == _FORMAT_VERSION:
         return
     raise ValueError(
-        f"{path} has format_version {format_version} (written by astrogwb "
+        f"format_version {format_version} (written by astrogwb "
         f"{version}); astrogwb {__version__} reads format version {_FORMAT_VERSION}; "
         "regenerate the background"
     )
