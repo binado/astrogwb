@@ -48,7 +48,7 @@ def _as_catalogue(
 def _read_csv_catalogue(path: Path) -> dict[str, np.ndarray]:
     """Header-named CSV columns as 1-D arrays."""
     data = np.atleast_1d(
-        np.genfromtxt(path, delimiter=",", names=True, dtype=None, encoding=None)
+        np.genfromtxt(path, delimiter=",", names=True, dtype=None, encoding="utf-8")
     )
     return _as_catalogue(data, source=str(path))
 
