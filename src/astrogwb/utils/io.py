@@ -26,12 +26,13 @@ from pydantic import BaseModel
 
 try:
     import h5py
+    import h5t  # noqa: F401
 except ModuleNotFoundError as error:
-    if error.name != "h5py":
+    if error.name not in {"h5py", "h5t"}:
         raise
     raise ImportError(
-        "astrogwb artifact files need h5py. Install it with the 'io' "
-        "extra: pip install 'astrogwb[io]'"
+        "astrogwb artifact files need h5py and h5t. Install them with the "
+        "'io' extra: pip install 'astrogwb[io]'"
     ) from error
 
 from astrogwb import __version__

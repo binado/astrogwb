@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -117,3 +119,19 @@ def test_take_keeps_the_first_draws_of_every_per_draw_array() -> None:
 def test_take_rejects_a_count_outside_the_catalog(n: int) -> None:
     with pytest.raises(ValueError, match="cannot take"):
         _catalog().take(n)
+
+
+def test_importing_the_background_without_h5t_names_the_io_extra() -> None:
+    code = (
+        "import sys; sys.modules['h5t'] = None; import astrogwb.background.simulation"
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", code],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode != 0
+    assert "astrogwb[io]" in result.stderr

@@ -7,7 +7,6 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, NamedTuple
 
-import h5t
 import numpy as np
 from jaxtyping import Shaped
 from numpy.typing import NDArray
@@ -15,7 +14,7 @@ from pydantic import field_validator
 
 from astrogwb import __version__
 from astrogwb.background.simulation.config import SimulationConfig
-from astrogwb.utils.io import atomic_path, h5py
+from astrogwb.utils.io import atomic_path, h5py, h5t
 
 __all__ = ["BackgroundDraw"]
 
