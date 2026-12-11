@@ -81,6 +81,8 @@ to also simulate detector noise. The HDF5 file stores the ``BackgroundDraw``
 as root datasets ``frequencies``, ``segment_counts`` and ``pair_spectral_density``.
 Root attributes include the ``SimulationConfig`` as JSON in ``metadata``,
 the astrogwb ``version``, and ``format_version = 2``, which the reader checks.
+The h5t schema checks that each row of ``pair_spectral_density`` has one value
+per entry in ``frequencies``.
 ``BackgroundDraw.write(path, config, **attrs)`` stores extra root attributes in the same
 atomic write. ``BackgroundDraw.read_attrs`` reads them back. The on-disk config
 stores the resolved detector definitions, so ``BackgroundDraw.read`` can

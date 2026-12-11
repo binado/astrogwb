@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
 from pathlib import Path
 from types import MappingProxyType
@@ -86,6 +87,32 @@ def test_a_file_round_trips_the_draw_and_its_config(
     )
 
 
+def test_reads_a_v2_file_written_with_h5py(tmp_path: Path) -> None:
+    config = _config()
+    path = tmp_path / "v2.h5"
+    frequencies = np.array([10, 20], dtype=np.float32)
+    spectra = np.ones((len(network_pairs(config.network)), len(frequencies)))
+    counts = np.array([3, 4], dtype=np.int32)
+    with h5py.File(path, "w") as file:
+        file.attrs["version"] = "0.11.0"
+        file.attrs["format_version"] = 2
+        file.attrs["metadata"] = json.dumps(config.to_metadata())
+        file.attrs["total_merger_rate"] = 1.5
+        file.create_dataset("frequencies", data=frequencies)
+        file.create_dataset("pair_spectral_density", data=spectra)
+        file.create_dataset("segment_counts", data=counts)
+
+    reopened, reopened_config = BackgroundDraw.read(path)
+
+    assert reopened_config == config
+    assert BackgroundDraw.read_attrs(path) == {"total_merger_rate": 1.5}
+    np.testing.assert_array_equal(reopened.frequencies, frequencies)
+    np.testing.assert_array_equal(reopened.pair_spectral_density, spectra)
+    np.testing.assert_array_equal(reopened.segment_counts, counts)
+    assert reopened.frequencies.dtype == np.float64
+    assert reopened.segment_counts.dtype == np.int64
+
+
 def test_pair_spectral_density_has_one_row_per_pair_and_frequency(
     draw: BackgroundDraw,
 ) -> None:
@@ -95,12 +122,17 @@ def test_pair_spectral_density_has_one_row_per_pair_and_frequency(
     )
 
 
-def test_file_has_single_network_layout(written: Path) -> None:
+def test_file_has_single_network_layout(draw: BackgroundDraw, written: Path) -> None:
     with h5py.File(written, "r") as file:
         assert set(file) == {"frequencies", "segment_counts", "pair_spectral_density"}
         assert "version" in file.attrs
         assert file.attrs["format_version"] == 2
         metadata = json.loads(file.attrs["metadata"])
+        np.testing.assert_array_equal(file["frequencies"][()], draw.frequencies)
+        np.testing.assert_array_equal(
+            file["pair_spectral_density"][()], draw.pair_spectral_density
+        )
+        np.testing.assert_array_equal(file["segment_counts"][()], draw.segment_counts)
 
     assert metadata["network"] == {
         name: detector.model_dump(mode="json") for name, detector in TRIANGLE.items()
@@ -136,18 +168,55 @@ def test_a_file_of_an_unsupported_format_is_refused(
         BackgroundDraw.read(stale)
 
 
+@pytest.mark.parametrize("format_version", [None, 1, 99])
+def test_read_attrs_refuses_an_unsupported_format_naming_the_file(
+    written: Path, tmp_path: Path, format_version: int | None
+) -> None:
+    stale = _edited(written, tmp_path, format_version=format_version)
+
+    with pytest.raises(ValueError, match=re.escape(str(stale))):
+        BackgroundDraw.read_attrs(stale)
+
+
 def test_extra_attrs_are_written_with_the_file_and_read_back(
     draw: BackgroundDraw, tmp_path: Path
 ) -> None:
     extra = {"hyperparameters": '{"alpha": 2.7}', "total_merger_rate": 1.5, "n": 3}
     path = draw.write(tmp_path / "attrs.h5", _config(), **extra)
 
+    with h5py.File(path, "r") as file:
+        assert {name: file.attrs[name] for name in extra} == extra
     assert BackgroundDraw.read_attrs(path) == extra
     assert BackgroundDraw.read(path)[1] == _config()
 
 
 def test_no_attrs_reads_back_empty(written: Path) -> None:
     assert BackgroundDraw.read_attrs(written) == {}
+
+
+def test_failed_draw_write_leaves_previous_file(
+    draw: BackgroundDraw, tmp_path: Path
+) -> None:
+    path = draw.write(tmp_path / "draw.h5", _config())
+    original = path.read_bytes()
+
+    with pytest.raises(ValueError, match="note"):
+        draw.write(path, _config(), note="embedded\0null")
+
+    assert path.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_read_rejects_a_mismatched_frequency_axis(
+    written: Path, tmp_path: Path
+) -> None:
+    path = _edited(written, tmp_path)
+    with h5py.File(path, "r+") as file:
+        del file["frequencies"]
+        file.create_dataset("frequencies", data=np.empty(0))
+
+    with pytest.raises(ValueError, match="pair_spectral_density"):
+        BackgroundDraw.read(path)
 
 
 @pytest.mark.parametrize("key", ["metadata", "version", "format_version"])

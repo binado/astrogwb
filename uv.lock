@@ -52,6 +52,7 @@ dependencies = [
 [package.optional-dependencies]
 cli = [
     { name = "h5py" },
+    { name = "h5t" },
 ]
 cuda = [
     { name = "jax", extra = ["cuda12"] },
@@ -61,6 +62,7 @@ cuda13 = [
 ]
 io = [
     { name = "h5py" },
+    { name = "h5t" },
 ]
 
 [package.dev-dependencies]
@@ -92,6 +94,7 @@ requires-dist = [
     { name = "gwmock-noise", specifier = ">=0.10.1" },
     { name = "gwmock-signal", extras = ["jax"], specifier = ">=0.15.0" },
     { name = "h5py", marker = "extra == 'io'", specifier = ">=3.15" },
+    { name = "h5t", marker = "extra == 'io'", specifier = ">=0.5.0" },
     { name = "jax", marker = "sys_platform == 'linux'", specifier = ">=0.10.2" },
     { name = "jax", extras = ["cpu"], marker = "sys_platform != 'linux'", specifier = ">=0.11.0" },
     { name = "jax", extras = ["cuda12"], marker = "extra == 'cuda'", specifier = ">=0.11.0" },
@@ -873,6 +876,21 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/41/8c/bbe98f813722b4873818a8db3e15aa3e625b59278566905ac439725e8070/h5py-3.16.0-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:346df559a0f7dcb31cf8e44805319e2ab24b8957c45e7708ce503b2ec79ba725", size = 5300253, upload-time = "2026-03-06T13:49:02.033Z" },
     { url = "https://files.pythonhosted.org/packages/32/9e/87e6705b4d6890e7cecdf876e2a7d3e40654a2ae37482d79a6f1b87f7b92/h5py-3.16.0-cp314-cp314t-win_amd64.whl", hash = "sha256:4c6ab014ab704b4feaa719ae783b86522ed0bf1f82184704ed3c9e4e3228796e", size = 3381671, upload-time = "2026-03-06T13:49:04.351Z" },
     { url = "https://files.pythonhosted.org/packages/96/91/9fad90cfc5f9b2489c7c26ad897157bce82f0e9534a986a221b99760b23b/h5py-3.16.0-cp314-cp314t-win_arm64.whl", hash = "sha256:faca8fb4e4319c09d83337adc80b2ca7d5c5a343c2d6f1b6388f32cfecca13c1", size = 2740706, upload-time = "2026-03-06T13:49:06.347Z" },
+]
+
+[[package]]
+name = "h5t"
+version = "0.5.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "h5py" },
+    { name = "jaxtyping" },
+    { name = "numpy" },
+    { name = "pydantic" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/e9/7f/2c5bf8f218fd9a9494ff18145037781c076afb2e0c7ecba621da14122fea/h5t-0.5.0.tar.gz", hash = "sha256:91e39a632ffcd9da2043e4b10c3ef350ee140f211e654de8ad16310d9b695fec", size = 19040, upload-time = "2026-12-07T21:34:02.394Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/86/d1/0f952b30e36d0e214e9db8a771dd44d6a865f1a6721f68979f72491b0289/h5t-0.5.0-py3-none-any.whl", hash = "sha256:5bd8d12f340b3d41194b00782b3fc7777c7d953012ee4bf419947396712568b3", size = 22232, upload-time = "2026-12-07T21:34:01.065Z" },
 ]
 
 [[package]]

@@ -26,12 +26,13 @@ from pydantic import BaseModel
 
 try:
     import h5py
+    import h5t  # noqa: F401
 except ModuleNotFoundError as error:
-    if error.name != "h5py":
+    if error.name not in {"h5py", "h5t"}:
         raise
     raise ImportError(
-        "astrogwb artifact files need h5py. Install it with the 'io' "
-        "extra: pip install 'astrogwb[io]'"
+        "astrogwb artifact files need h5py and h5t. Install them with the "
+        "'io' extra: pip install 'astrogwb[io]'"
     ) from error
 
 from astrogwb import __version__
@@ -39,6 +40,7 @@ from astrogwb import __version__
 __all__ = [
     "Arrays",
     "atomic_h5",
+    "atomic_path",
     "load",
     "read_tree",
     "write",
@@ -53,8 +55,8 @@ type Arrays = dict[str, NDArray[Any] | Arrays]
 
 
 @contextmanager
-def atomic_h5(path: str | Path) -> Generator[Any]:
-    """An ``h5py.File`` open for writing beside ``path``, renamed onto it on success.
+def atomic_path(path: str | Path) -> Generator[Path]:
+    """Yield a temporary path beside ``path`` and rename it into place on success.
 
     A reader sees no file at ``path`` or a complete one: if the body raises,
     the temporary file is removed and ``path`` is left as it was.
@@ -70,13 +72,26 @@ def atomic_h5(path: str | Path) -> Generator[Any]:
         dir=target.parent, prefix=f".{target.stem}.", suffix=".h5.tmp"
     )
     os.close(handle)
+    staging = Path(temporary)
     try:
-        with h5py.File(temporary, "w") as file:
-            yield file
-        os.replace(temporary, target)
+        yield staging
+        os.replace(staging, target)
     except BaseException:
-        Path(temporary).unlink(missing_ok=True)
+        staging.unlink(missing_ok=True)
         raise
+
+
+@contextmanager
+def atomic_h5(path: str | Path) -> Generator[Any]:
+    """Open an HDF5 file for writing and publish it at ``path`` on success.
+
+    Parameters
+    ----------
+    path
+        File path.
+    """
+    with atomic_path(path) as staging, h5py.File(staging, "w") as file:
+        yield file
 
 
 def _leaves(tree: Mapping[str, object], prefix: str = "") -> Iterator[tuple[str, Any]]:

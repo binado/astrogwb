@@ -12,7 +12,7 @@ pip install astrogwb
 ```
 
 Use `pip install "astrogwb[cli]"` for the simulation command,
-or `pip install "astrogwb[io]"` for HDF5 catalog serialization.
+or `pip install "astrogwb[io]"` for HDF5 serialization.
 JAX CUDA extras are available as `astrogwb[cuda]` (CUDA 12) and `astrogwb[cuda13]` (CUDA 13). Choose one for your system.
 
 ## Usage
