@@ -1,6 +1,40 @@
 Simulating detector-pair backgrounds
 ====================================
 
+From a population and a rate
+----------------------------
+
+:func:`~astrogwb.background.simulation.simulate` composes an intrinsic
+:class:`~astrogwb.populations.Population` with an
+:class:`~astrogwb.rates.EventRate`. Pass the same ``redshift`` interval you give
+the background prediction. Poisson counts use
+``rate.total_rate(params, redshift=redshift) * segment_duration``, redshifts are
+drawn from the normalized rate law, and distances follow from the rate's
+cosmology and any ``xi_0``, ``xi_n`` in ``params``. Inclination, sky position,
+polarization angle and coalescence phase are drawn isotropically. Exactly as
+many sources as the counts need are generated, so there is no pool to size.
+
+.. code:: python
+
+   from astrogwb.background.simulation import simulate
+   from astrogwb.cosmology import FlatLCDM
+   from astrogwb.populations import coba
+   from astrogwb.rates import EventRate, GaussLegendre, madau_dickinson
+
+   rate = EventRate(merger_rate=madau_dickinson, cosmology=FlatLCDM)
+   draw = simulate(
+       key, population=coba.bns, rate=rate, params=params,
+       redshift=GaussLegendre(64, 0.01, 20.0), generator=generator, network=hl,
+       num_segments=1024, segment_duration=16.0,
+   )
+
+``population`` may be a factory, bound at ``params``, or an already bound
+``Population``. For a fixed key, ``simulate_detector_noise`` does not change the
+sources or counts.
+
+Fixed event pools
+-----------------
+
 Supply a fixed pool of physical events as a mapping of column names to arrays. Each row
 must describe one merger from the population whose **observer-frame rate**, in events
 per second, is passed to the simulator. Apply any redshift or selection cuts to both the
