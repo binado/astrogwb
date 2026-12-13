@@ -7,6 +7,7 @@ given, so no static scalar is extracted from a traced value.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import overload
 
 import jax
@@ -280,3 +281,46 @@ def differential_comoving_volume(
         hubble_constant,
         omega_m,
     )
+
+
+@dataclass(frozen=True)
+class FlatLCDM:
+    """Flat LambdaCDM cosmology bound to its parameters.
+
+    Parameters
+    ----------
+    params
+        Hyperparameter values. Reads ``H0`` in km s^-1 Mpc^-1 and ``Omega_m``.
+    """
+
+    H0: ArrayLike
+    Omega_m: ArrayLike
+
+    def __init__(self, params: Mapping[str, ArrayLike]) -> None:
+        object.__setattr__(self, "H0", params["H0"])
+        object.__setattr__(self, "Omega_m", params["Omega_m"])
+
+    def luminosity_distance(self, redshift: ArrayLike) -> jax.Array:
+        """Luminosity distance in Mpc.
+
+        Parameters
+        ----------
+        redshift
+            Redshift.
+        """
+        return luminosity_distance(redshift, self.H0, self.Omega_m)
+
+    def differential_comoving_volume(self, redshift: ArrayLike) -> jax.Array:
+        """All-sky differential comoving volume in Mpc^3 per unit redshift.
+
+        Parameters
+        ----------
+        redshift
+            Redshift.
+        """
+        return differential_comoving_volume(redshift, self.H0, self.Omega_m)
+
+
+jax.tree_util.register_dataclass(
+    FlatLCDM, data_fields=["H0", "Omega_m"], meta_fields=[]
+)

@@ -9,8 +9,8 @@ import numpyro.distributions as dist
 from numpyro import handlers
 from tolerances import assert_close
 
+from astrogwb.populations._handlers import InverseCDF
 from astrogwb.populations.mass.uniform_mass_pair import uniform_mass_pair_model
-from astrogwb.utils.numpyro import InverseCDF
 
 
 def _model(scale: float = 1.0) -> None:

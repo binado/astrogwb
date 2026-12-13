@@ -37,8 +37,8 @@ from reference_population import reference_merger_rate_distance_and_logprob
 from tolerances import assert_close
 
 from astrogwb.cosmology import log_gw_em_ratio
-from astrogwb.populations import SourceModel, coba
-from astrogwb.utils.numpyro import sample_and_logprob
+from astrogwb.populations import Population, coba
+from astrogwb.populations._handlers import sample_and_logprob
 
 #: The deterministic output governing waveform amplitude.
 LUMINOSITY_DISTANCE_SITE = "luminosity_distance"
@@ -56,7 +56,7 @@ OFF_FIDUCIALS: dict[str, float] = {
     "z_peak": 1.9,
     "xi_0": 1.4,
     "xi_n": 2.3,
-    "local_merger_rate": 2.5 * FIDUCIALS["local_merger_rate"],
+    "R0": 2.5 * FIDUCIALS["R0"],
 }
 
 STOCHASTIC_SITES = frozenset(
@@ -137,8 +137,8 @@ GAUSSIAN_PARAMS: dict[str, float] = {
 MASS_SITES = ("source_frame_mass_1", "source_frame_mass_2")
 
 
-def _gaussian_source_model(params: Mapping[str, ArrayLike]) -> SourceModel:
-    return coba.source_model(params, mass_model="gaussian")
+def _gaussian_source_model(params: Mapping[str, ArrayLike]) -> Population:
+    return coba.bns(params, mass_model="gaussian")
 
 
 def _gaussian_population() -> MockPopulation:
@@ -199,9 +199,7 @@ def test_identical_arrival_priors_cancel_from_importance_ratios(
 def test_source_evaluate_needs_no_physical_rate() -> None:
     """Evaluating a density never reads the rate, so a proposal can omit it."""
     without_rate = {
-        name: value
-        for name, value in POPULATION_PARAMS.items()
-        if name != "local_merger_rate"
+        name: value for name, value in POPULATION_PARAMS.items() if name != "R0"
     }
     _, luminosity_distance = evaluate(mock_population(), without_rate, sample_values())
     assert luminosity_distance.shape == SAMPLE_REDSHIFTS.shape
