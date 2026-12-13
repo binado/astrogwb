@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import NamedTuple, Protocol
+from typing import NamedTuple, Protocol, cast, runtime_checkable
 
 import jax
 from jax.typing import ArrayLike
@@ -106,6 +106,13 @@ class BackgroundModel(Protocol):
         ...
 
 
+@runtime_checkable
+class _Preparable(Protocol):
+    """A model that caches its moments before use, outside transformations."""
+
+    def prepare(self, *, second_moment: bool) -> BackgroundModel: ...
+
+
 @dataclass(frozen=True)
 class _PreparedBackground[M: BackgroundModel]:
     """A background with its moment request bound statically."""
@@ -140,7 +147,9 @@ def _prepare_background[M: BackgroundModel](
     """Bind the moment request of a background model.
 
     The request is a static field of the returned pytree, so a jitted caller
-    compiles once per request and a model never sees a traced flag.
+    compiles once per request and a model never sees a traced flag. A model
+    with a ``prepare(second_moment=...)`` method is replaced by what that
+    returns, so it caches the requested moments once, here.
 
     Parameters
     ----------
@@ -156,4 +165,6 @@ def _prepare_background[M: BackgroundModel](
         A pytree with ``frequencies`` and ``__call__(params)`` returning a
         :class:`BackgroundPrediction`.
     """
+    if isinstance(background, _Preparable):
+        background = cast("M", background.prepare(second_moment=second_moment))
     return _PreparedBackground(background, second_moment)

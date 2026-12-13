@@ -13,7 +13,6 @@ Reference catalogs
    ~background.importance.ReferenceCatalog
    ~background.importance.spectrum.INCLINATION_MEAN
    ~background.importance.spectrum.INCLINATION_RAW_SECOND_MOMENT
-   ~background.importance.spectrum.phinney_kernel
 
 Catalog models and diagnostics
 ------------------------------
@@ -22,7 +21,7 @@ Catalog models and diagnostics
    :toctree: generated/
    :nosignatures:
 
-   ~background.importance.CatalogModel
+   ~background.CatalogBackground
    ~background.importance.diagnostics.relative_ess
 
 Population models

@@ -28,7 +28,6 @@ from astrogwb_mock_population import (
     build_mock_catalog,
     build_reference_catalog,
     build_reference_spectrum,
-    mock_merger_rate,
 )
 from tolerances import assert_close
 
@@ -157,9 +156,7 @@ def resolutions(
         # sources. The injection is its own fiducial prediction, so the
         # chi^2 term vanishes at the fiducials and every log-weight is zero.
         run["estimator"] = build_reference_spectrum(
-            reference,
-            merger_rate=mock_merger_rate,
-            frequencies=run["frequencies"],
+            reference, frequencies=run["frequencies"]
         )
         run["observed"] = run["estimator"].spectral_density(FIDUCIALS)
         run["snr_squared"] = float(

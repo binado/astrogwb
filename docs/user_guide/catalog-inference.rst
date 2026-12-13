@@ -12,7 +12,7 @@ reference redshift, face-on, and generates their intensities:
    import jax
    import numpy as np
 
-   from astrogwb.background.importance import CatalogModel, ReferenceCatalog
+   from astrogwb.background import CatalogBackground, ReferenceCatalog
    from astrogwb.populations import coba
    from astrogwb.waveform import WaveformConfig, waveform_generator
 
@@ -64,41 +64,30 @@ target parameters.
 
    import numpy as np
 
-   from astrogwb.rates import madau_dickinson_rate
+   from astrogwb.cosmology import FlatLCDM
+   from astrogwb.rates import EventRate, GaussLegendre, madau_dickinson
 
 
-   def intrinsic_log_prob(intrinsic, target):
-       return coba.bns(target, mass_model="uniform").log_prob(intrinsic)
-
-
-   def merger_rate(redshift, target):
-       return madau_dickinson_rate(
-           redshift,
-           target["gamma"],
-           target["kappa"],
-           target["z_peak"],
-           target["R0"],
-       )
-
-
+   rate = EventRate(merger_rate=madau_dickinson, cosmology=FlatLCDM)
    frequencies = np.arange(10.0, 200.0, 2.0)
-   model = CatalogModel.from_catalog(
+   background = CatalogBackground(
        catalog,
-       merger_rate=merger_rate,
-       log_prob=intrinsic_log_prob,
+       rate=rate,
        frequencies=frequencies,
-       num_redshift_nodes=32,
-       minimum_redshift=0.01,
-       maximum_redshift=20.0,
+       redshift=GaussLegendre(64, 0.01, 20.0),
    )
-   prediction = model(
-       {**params, "mass_width": 1.2, "H0": 70.0, "xi_0": 1.2, "xi_n": 1.91},
-       second_moment=True,
+   prediction = background(
+       {**params, "H0": 70.0, "xi_0": 1.2, "xi_n": 1.91}, second_moment=True
    )
 
-When the target intrinsic density matches the proposal throughout the analysis, pass
-``target_matches_proposal=True`` in place of ``log_prob`` to cache the unit-weight
-moments.
+The cosmology, propagation and merger-rate parameters vary at evaluation. The intrinsic
+target is fixed: with no ``target``, the catalog's own proposal is the target, the
+importance weights are one, and no density is evaluated. To reweight to a different
+intrinsic population, bind it at construction with ``target=coba.bns({**params,
+"mass_width": 1.2}, mass_model="uniform")``. The weights
+:math:`\exp(\log p - \log q)` are ordinary importance weights, computed once, and the
+relative effective sample size is reported in ``prediction.diagnostics``. The proposal
+must cover the target wherever it contributes. This is documented, not checked.
 
 ``prediction.spectral_density`` is the background’s mean, :math:`S_h = 2\mathcal
 R\langle I\rangle`, and ``prediction.intensity_second_moment`` is :math:`4\mathcal

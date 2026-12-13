@@ -13,8 +13,10 @@ import pytest
 from astrogwb_mock_population import POPULATION_PARAMS, analytic_generator
 from pydantic import BaseModel
 
-from astrogwb.background.importance import CatalogModel, ReferenceCatalog
+from astrogwb.background.importance import CatalogBackground, ReferenceCatalog
+from astrogwb.cosmology import FlatLCDM
 from astrogwb.populations import coba, population
+from astrogwb.rates import EventRate, GaussLegendre
 
 Z_REF = 0.3
 KEY = jax.random.PRNGKey(7)
@@ -96,19 +98,17 @@ def test_reweighting_a_catalog_without_density_fails(proposal, generator) -> Non
     catalog = _build(proposal, generator, store_log_prob=False)
 
     def build(**kwargs):
-        return CatalogModel.from_catalog(
+        return CatalogBackground(
             catalog,
-            merger_rate=lambda z, params: jnp.ones_like(z),
+            rate=EventRate(lambda z, params: jnp.ones_like(z), FlatLCDM),
             frequencies=jnp.asarray([20.0, 40.0]),
-            minimum_redshift=Z_REF,
-            maximum_redshift=1.0,
-            num_redshift_nodes=4,
+            redshift=GaussLegendre(4, Z_REF, 1.0),
             **kwargs,
         )
 
-    build(target_matches_proposal=True)
+    build()
     with pytest.raises(ValueError, match="store_log_prob"):
-        build(log_prob=lambda intrinsic, params: jnp.zeros(N))
+        build(target=proposal)
 
 
 @pytest.mark.parametrize("store", [True, False])

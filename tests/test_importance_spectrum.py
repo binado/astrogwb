@@ -2,44 +2,36 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
 import jax
-import jax.numpy as jnp
 import numpy as np
 import pytest
 from astrogwb_mock_population import (
     EXTRINSIC_SITES,
     FIDUCIALS,
     INTRINSIC_DENSITY_SITES,
+    MOCK_EVENT_RATE,
     bns_reference_catalog,
     build_reference_catalog,
     build_reference_spectrum,
     draw_bns_sources,
-    mock_merger_rate,
-    mock_population,
-    population_models,
-    source_draw_model,
-    uniform_bns_log_prob,
     uniform_source_model,
 )
-from numpyro import handlers
 from tolerances import assert_close, assert_converges
 
-from astrogwb.background.importance import ReferenceCatalog
-from astrogwb.background.importance.model import CatalogModel
+from astrogwb.background.importance import CatalogBackground, ReferenceCatalog
 from astrogwb.background.importance.spectrum import (
     INCLINATION_MEAN,
     INCLINATION_RAW_SECOND_MOMENT,
-    _redshift_quadrature,
-    phinney_kernel,
 )
 from astrogwb.constants import SECONDS_PER_YEAR
-from astrogwb.cosmology import log_gw_em_ratio, luminosity_distance
+from astrogwb.cosmology import gw_distance_ratio, log_gw_em_ratio, luminosity_distance
 from astrogwb.distributions.mass import MaxOfTwoUniformsDistribution
-from astrogwb.populations._handlers import Sampling, sample_and_logprob
-from astrogwb.rates import differential_merger_rate, madau_dickinson_rate
+from astrogwb.populations._handlers import Sampling
+from astrogwb.rates import GaussLegendre
 from astrogwb.utils import gauss_legendre_nodes_weights
 from astrogwb.waveform import WaveformConfig, inclination_factor, waveform_generator
 
@@ -59,6 +51,10 @@ OBSERVED_WAVEFORM = WaveformConfig(
 #: Redshift nodes of the comparisons.
 NUM_NODES = 3
 
+#: The mass-pair target of the reweighted comparisons: wider than the proposal's
+#: lower edge, so some weights exceed one.
+SHIFTED_MASSES = {"minimum_mass": 0.9, "mass_width": 1.6}
+
 #: Observation time of the shot-noise comparisons, in years.
 OBSERVATION_TIME = 1.0
 
@@ -66,13 +62,14 @@ OBSERVATION_TIME = 1.0
 CONVERGENCE_RESOLUTIONS: tuple[float, ...] = (0.4, 0.2, 0.1, 0.05)
 
 
-def _covariance(model: CatalogModel, params: dict[str, Any]) -> np.ndarray:
+def _covariance(model: CatalogBackground, params: dict[str, Any]) -> np.ndarray:
     """The physical covariance of a realization over :data:`OBSERVATION_TIME`, ``(F, F)``."""
     seconds = OBSERVATION_TIME * SECONDS_PER_YEAR
-    return np.asarray(model.intensity_second_moment(params)) / seconds
+    moment = model(params, second_moment=True).intensity_second_moment
+    return np.asarray(moment) / seconds
 
 
-def _bin_variance(model: CatalogModel, params: dict[str, Any]) -> np.ndarray:
+def _bin_variance(model: CatalogBackground, params: dict[str, Any]) -> np.ndarray:
     """The per-bin shot-noise variance, ``(F,)``."""
     return np.diag(_covariance(model, params))
 
@@ -183,15 +180,14 @@ def _spectrum(
     *,
     minimum_redshift: float | None = None,
     **settings: Any,
-) -> CatalogModel:
-    """``catalog`` bound to the mock target on the setup's window and observed grid."""
+) -> CatalogBackground:
+    """``catalog`` bound to the mock rate on the setup's interval and observed grid."""
     settings.setdefault(
         "frequencies", np.asarray(waveform_generator(OBSERVED_WAVEFORM).frequencies)
     )
     settings.setdefault("num_redshift_nodes", NUM_NODES)
     return build_reference_spectrum(
         catalog,
-        merger_rate=mock_merger_rate,
         minimum_redshift=(
             setup.minimum_redshift if minimum_redshift is None else minimum_redshift
         ),
@@ -215,7 +211,7 @@ def test_importance_path_does_not_construct_a_redshift_distribution(
         "astrogwb.distributions.redshift.base.RedshiftDistribution.__init__", fail
     )
     catalog = _catalog(reference_setup, jax.random.key(41))
-    model = _spectrum(catalog, reference_setup, reweight_masses=False)
+    model = _spectrum(catalog, reference_setup)
     assert np.all(np.isfinite(model.spectral_density(reference_setup.fiducials)))
 
 
@@ -286,54 +282,45 @@ def _spectrum_on_nodes(
     setup: ReferenceSetup,
     key: jax.Array,
     params: dict[str, float],
-    density_sites: tuple[str, ...],
+    target: Mapping[str, float] | None,
     *,
     covariance: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """The quadrature by brute force: every draw generated at every node.
 
     No rescaling: the waveform is generated in the observer frame at each node,
-    at the fiducial distance, and the redshift kernel is read off the target's
-    own model row by row. Returns the spectrum and its shot-noise variance over
+    at the gravitational-wave distance of ``params``. The event rate is the
+    quadrature's. Returns the spectrum and its shot-noise variance over
     :data:`OBSERVATION_TIME`, the latter from each node's power at the target
-    distance, squared.
+    distance, squared, or the full covariance with ``covariance``. ``target``
+    holds the intrinsic hyperparameters of the importance weights, or ``None``
+    for unit weights.
     """
-    population = mock_population()
-    minimum, maximum = setup.minimum_redshift, setup.maximum_redshift
-    redshift, weights = _redshift_quadrature(minimum, maximum, NUM_NODES)
-    fiducial_model = source_draw_model(
-        *population_models(
-            population,
-            setup.fiducials,
-            minimum_redshift=minimum,
-            maximum_redshift=maximum,
-            n_grid=setup.n_grid,
-        )
-    )
-    samples = sample_and_logprob(
-        handlers.condition(
-            handlers.condition(
-                fiducial_model,
-                data={"redshift": minimum, "inclination": 0.0},
-            ),
-            data={name: 0.0 for name in EXTRINSIC_SITES},
-        ),
-        key,
-        num_samples=setup.num_samples,
-        density_sites=(),
-    )[0]
-    # Every source at every node, node-major: row ``j * N + k`` is source ``k``
-    # at node ``j``, replayed through the model so redshift-derived columns
-    # (the luminosity distance) are recomputed.
+    nodes, weights = GaussLegendre(
+        NUM_NODES, setup.minimum_redshift, setup.maximum_redshift
+    ).nodes_and_weights()
+    nodes, weights = np.asarray(nodes), np.asarray(weights)
+    samples = _samples(setup, key)
     count = setup.num_samples
-    tiled = {
-        name: np.tile(np.asarray(values), redshift.size)
+    if target is None:
+        importance = np.ones(count)
+    else:
+        intrinsic = {k: v for k, v in samples.items() if k != "inclination"}
+        proposal = uniform_source_model(setup.fiducials).log_prob(intrinsic)
+        importance = np.exp(
+            np.asarray(uniform_source_model(target).log_prob(intrinsic) - proposal)
+        )
+    distance = np.asarray(
+        luminosity_distance(nodes, params["H0"], params["Omega_m"])
+        * gw_distance_ratio(nodes, params)
+    )
+    # Node-major: row ``j * count + k`` is source ``k`` at node ``j``.
+    rows = {
+        name: np.tile(np.asarray(values), nodes.size)
         for name, values in samples.items()
     }
-    tiled["redshift"] = np.repeat(redshift, count)
-    tiled["inclination"] = np.full(count * redshift.size, 0.0)
-    outputs, _ = sample_and_logprob(fiducial_model, density_sites=(), values=tiled)
-    rows = {name: np.asarray(values) for name, values in outputs.items()}
+    rows["redshift"] = np.repeat(nodes, count)
+    rows["luminosity_distance"] = np.repeat(distance, count)
     # Independent inclination integral: generate actual waveforms at each
     # Gauss-Legendre node, rather than using the production moment constants.
     cosine, orientation_weights = np.polynomial.legendre.leggauss(5)
@@ -342,66 +329,36 @@ def _spectrum_on_nodes(
         [
             np.asarray(
                 jax.jit(generator.intensity)(
-                    {
-                        **rows,
-                        "inclination": np.full(count * redshift.size, np.arccos(c)),
-                    },
+                    {**rows, "inclination": np.full(count * nodes.size, np.arccos(c))}
                 )
             ).T
             for c in cosine
         ]
-    ).reshape(5, -1, NUM_NODES, count)
-    power = np.einsum("l,lfzn->fzn", orientation_weights / 2, powers)
-    squared_power = np.einsum("l,lfzn->fzn", orientation_weights / 2, powers**2)
-
-    redshift_distribution, source_model = population_models(
-        population,
-        params,
-        minimum_redshift=minimum,
-        maximum_redshift=maximum,
-        n_grid=setup.n_grid,
+    ).reshape(5, -1, nodes.size, count)
+    event_rate = weights * np.asarray(MOCK_EVENT_RATE.differential_rate(nodes, params))
+    scatter = (OBSERVATION_TIME * SECONDS_PER_YEAR) ** -1
+    spectrum = np.einsum(
+        "l,lfzn,z,n->f", orientation_weights / 2, powers, event_rate, importance
     )
-    merger_rate = redshift_distribution.total_merger_rate()
-    model = source_draw_model(redshift_distribution, source_model)
-    outputs, log_density = sample_and_logprob(
-        model, density_sites=("redshift",), values=rows
-    )
-    distance_ratio = rows["luminosity_distance"] / outputs["luminosity_distance"]
-    target_power = power * distance_ratio.reshape(NUM_NODES, 6) ** 2
-    density = weights * np.exp(log_density[::6])
-    first = {name: values[:6] for name, values in rows.items()}
-    _, target = sample_and_logprob(model, density_sites=density_sites, values=first)
-    _, drawn = sample_and_logprob(
-        fiducial_model, density_sites=density_sites, values=first
-    )
-    importance = np.exp(np.asarray(target) - np.asarray(drawn))
-    rate = float(merger_rate)
-    spectrum = rate * np.einsum("fzn,z,n->f", target_power, density, importance) / 6
-    target_squared_power = squared_power * distance_ratio.reshape(NUM_NODES, 6) ** 4
-    second_moment = (
-        np.einsum("fzn,z,n->f", target_squared_power, density, importance) / 6
-    )
-    variance = rate * second_moment / (OBSERVATION_TIME * SECONDS_PER_YEAR)
     if covariance:
-        target_powers = powers * distance_ratio.reshape(NUM_NODES, count) ** 2
-        raw_product = (
-            np.einsum(
-                "l,lfzn,lgzn,z,n->fg",
-                orientation_weights / 2,
-                target_powers,
-                target_powers,
-                density,
-                importance,
-            )
-            / count
+        raw_product = np.einsum(
+            "l,lfzn,lgzn,z,n->fg",
+            orientation_weights / 2,
+            powers,
+            powers,
+            event_rate,
+            importance,
         )
-        return spectrum, rate * raw_product / (OBSERVATION_TIME * SECONDS_PER_YEAR)
-    return spectrum, variance
+        return spectrum / count, raw_product * scatter / count
+    variance = np.einsum(
+        "l,lfzn,z,n->f", orientation_weights / 2, powers**2, event_rate, importance
+    )
+    return spectrum / count, variance * scatter / count
 
 
 def _rescaled_ladder_and_oracle(
     setup: ReferenceSetup,
-    density_sites: tuple[str, ...],
+    target: Mapping[str, float] | None,
     points: list[dict[str, float]],
     *,
     variance: bool = False,
@@ -409,17 +366,16 @@ def _rescaled_ladder_and_oracle(
     """Rescaled predictions across ``CONVERGENCE_RESOLUTIONS``, brute-force oracle, and steps."""
     key = jax.random.key(41)
     oracle = np.stack(
-        [
-            _spectrum_on_nodes(setup, key, p, density_sites)[int(variance)]
-            for p in points
-        ]
+        [_spectrum_on_nodes(setup, key, p, target)[int(variance)] for p in points]
     )
     estimates: list[np.ndarray] = []
     spacings: list[float] = []
     for resolution in CONVERGENCE_RESOLUTIONS:
         refined = _with_resolution(setup, resolution)
         model = _spectrum(
-            _catalog(refined, key), refined, reweight_masses=bool(density_sites)
+            _catalog(refined, key),
+            refined,
+            target=None if target is None else uniform_source_model(target),
         )
         estimates.append(
             np.stack(
@@ -449,7 +405,7 @@ def test_rescaled_prediction_matches_waveforms_generated_at_every_node(
         {**fiducials, "xi_0": 1.2, "xi_n": 2.0},
     ]
     estimates, oracle, spacings = _rescaled_ladder_and_oracle(
-        reference_setup, (), points, variance=variance
+        reference_setup, None, points, variance=variance
     )
 
     # Linear interpolation of an f^(-7/3) power law converges at second
@@ -462,10 +418,9 @@ def test_rescaled_prediction_matches_waveforms_generated_at_every_node(
 def test_rescaled_prediction_reweights_like_waveforms_generated_at_every_node(
     reference_setup: ReferenceSetup, variance: bool
 ) -> None:
-    sites = ("source_frame_mass_1", "source_frame_mass_2")
-    points = [{**reference_setup.fiducials, "minimum_mass": 0.9, "mass_width": 1.6}]
+    target = {**reference_setup.fiducials, **SHIFTED_MASSES}
     estimates, oracle, spacings = _rescaled_ladder_and_oracle(
-        reference_setup, sites, points, variance=variance
+        reference_setup, target, [target], variance=variance
     )
 
     # Linear interpolation converges at second order in the log-frequency
@@ -473,83 +428,17 @@ def test_rescaled_prediction_reweights_like_waveforms_generated_at_every_node(
     assert_converges(estimates, oracle, spacings=spacings, order=2.0)
 
 
-@pytest.mark.integration
-def test_explicit_bns_weights_at_proposal_and_shifted_support(
-    reference_setup: ReferenceSetup,
-) -> None:
-    fiducials = reference_setup.fiducials
-    key = jax.random.key(41)
-    samples = _samples(reference_setup, key, sampling="sobol", num_samples=32)
-    reference = _catalog(reference_setup, key, samples=samples)
-    source_model = uniform_source_model
-
-    frequencies = np.asarray(waveform_generator(OBSERVED_WAVEFORM).frequencies)
-    settings: dict[str, Any] = {
-        "frequencies": frequencies,
-        "num_redshift_nodes": NUM_NODES,
-        "minimum_redshift": reference_setup.minimum_redshift,
-        "maximum_redshift": reference_setup.maximum_redshift,
-        "merger_rate": mock_merger_rate,
-    }
-    explicit = CatalogModel.from_catalog(
-        reference, log_prob=uniform_bns_log_prob, **settings
-    )
-    cached = CatalogModel.from_catalog(
-        reference, target_matches_proposal=True, **settings
-    )
-    predict = jax.jit(CatalogModel.__call__)
-    weights = jax.jit(CatalogModel.log_weights)
-    cumulants = jax.jit(
-        lambda model, params, projectors: model.projected_cumulants(
-            params, projectors, observation_time=OBSERVATION_TIME
-        )
-    )
-    projectors = jnp.ones((1, frequencies.size))
-    narrow = {**fiducials, "mass_width": 1.0}
-    np.testing.assert_array_equal(weights(cached, fiducials), 0)
-
-    def traced_density(params: dict[str, float]) -> jax.Array:
-        _, log_prob = sample_and_logprob(
-            source_model(params),
-            density_sites=INTRINSIC_DENSITY_SITES,
-            values=samples,
-        )
-        return log_prob
-
-    shifted_weights = weights(explicit, narrow)
-    assert np.any(np.isneginf(shifted_weights))
-    assert np.any(np.isfinite(shifted_weights))
-    with pytest.warns(UserWarning, match="Out-of-support"):
-        expected_weights = traced_density(narrow) - traced_density(fiducials)
-    assert_close(shifted_weights, expected_weights)
-
-    for result, baseline in zip(
-        jax.tree.leaves(predict(explicit, fiducials)),
-        jax.tree.leaves(predict(cached, fiducials)),
-        strict=True,
-    ):
-        assert_close(result, baseline)
-    assert_close(
-        cumulants(explicit, fiducials, projectors),
-        cumulants(cached, fiducials, projectors),
-    )
-    np.testing.assert_array_equal(
-        predict(explicit, narrow).total_merger_rate,
-        predict(explicit, fiducials).total_merger_rate,
-    )
-
-
 @pytest.fixture
-def shot_noise_model(reference_setup: ReferenceSetup) -> CatalogModel:
+def shot_noise_model(reference_setup: ReferenceSetup) -> CatalogBackground:
     """One reference catalog bound to its own proposal."""
     catalog = _catalog(reference_setup, jax.random.key(41))
-    return _spectrum(catalog, reference_setup, reweight_masses=False)
+    return _spectrum(catalog, reference_setup)
 
 
 @pytest.mark.integration
 def test_rescaled_shot_noise_grows_linearly_with_the_hubble_constant(
     reference_setup: ReferenceSetup,
-    shot_noise_model: CatalogModel,
+    shot_noise_model: CatalogBackground,
 ) -> None:
     """The squared kernel goes as :math:`D_H / \\chi^2 \\propto H_0`."""
     hubble_constant = 90.0
@@ -561,40 +450,13 @@ def test_rescaled_shot_noise_grows_linearly_with_the_hubble_constant(
     assert_close(ratio, np.full(ratio.shape, hubble_constant / fiducials["H0"]))
 
 
-@pytest.mark.parametrize("xi_0", [1.0, 0.8])
-def test_phinney_kernel_times_the_distance_ratio_squared_is_the_rate_density(
-    xi_0: float,
-) -> None:
-    """Undoing the distance factor leaves ``psi / (1 + z) dV_c/dz`` per second."""
-    redshift, _ = _redshift_quadrature(0.1, 5.0, 24)
-    hubble_constant, omega_m, reference_distance = 67.66, 0.3096, 700.0
-    merger_rate = np.asarray(madau_dickinson_rate(redshift, 1.42, 4.62, 1.84, 770.0))
-    distance_ratio = xi_0 + (1.0 - xi_0) * (1.0 + redshift) ** -2.0
-
-    kernel = phinney_kernel(
-        redshift,
-        merger_rate,
-        distance_ratio,
-        hubble_constant,
-        omega_m,
-        reference_distance,
-    )
-    distance = distance_ratio * luminosity_distance(redshift, hubble_constant, omega_m)
-    undone = np.asarray(kernel) * (np.asarray(distance) / reference_distance) ** 2
-
-    assert_close(
-        undone,
-        differential_merger_rate(redshift, merger_rate, hubble_constant, omega_m),
-    )
-
-
 @pytest.mark.parametrize(("parameter", "exponent"), [("H0", -1.0), ("R0", 1.0)])
 def test_spectrum_scales_as_a_power_of_h0_and_the_R0(
     parameter: str, exponent: float
 ) -> None:
     """``S ~ 1/H0`` and ``S ~ R0``: the exponents the cosmology and kernel imply."""
     spectrum = build_reference_spectrum(
-        build_reference_catalog(num_sources=16), merger_rate=mock_merger_rate
+        build_reference_catalog(num_sources=16)
     ).spectral_density
     fiducial = FIDUCIALS[parameter]
     factor = 1.3
@@ -612,9 +474,7 @@ def _bound_predictions(
     minimum_redshift: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """The spectrum and shot-noise variance of ``catalog`` at the fiducials."""
-    model = _spectrum(
-        catalog, setup, minimum_redshift=minimum_redshift, reweight_masses=False
-    )
+    model = _spectrum(catalog, setup, minimum_redshift=minimum_redshift)
     return (
         np.asarray(model.spectral_density(setup.fiducials)),
         np.asarray(_bin_variance(model, setup.fiducials)),
@@ -744,16 +604,15 @@ def test_reference_conversion_rejects_higher_modes_and_precession(
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(
-    "density_sites", [(), ("source_frame_mass_1", "source_frame_mass_2")]
-)
+@pytest.mark.parametrize("shifted", [False, True], ids=["unit", "fixed"])
 def test_dense_covariance_matches_physical_inclination_quadrature(
-    reference_setup: ReferenceSetup, density_sites: tuple[str, ...]
+    reference_setup: ReferenceSetup, shifted: bool
 ) -> None:
     key = jax.random.key(41)
-    params = {**reference_setup.fiducials, "minimum_mass": 0.9, "mass_width": 1.6}
+    params = {**reference_setup.fiducials, **(SHIFTED_MASSES if shifted else {})}
+    target = params if shifted else None
     _, expected = _spectrum_on_nodes(
-        reference_setup, key, params, density_sites, covariance=True
+        reference_setup, key, params, target, covariance=True
     )
     estimates: list[np.ndarray] = []
     spacings: list[float] = []
@@ -762,7 +621,7 @@ def test_dense_covariance_matches_physical_inclination_quadrature(
         model = _spectrum(
             _catalog(refined, key),
             refined,
-            reweight_masses=bool(density_sites),
+            target=None if target is None else uniform_source_model(target),
         )
         estimates.append(_covariance(model, params))
         spacings.append(_log_grid_step(refined.waveform))
@@ -777,11 +636,8 @@ def test_dense_covariance_matches_physical_inclination_quadrature(
     ("minimum", "maximum", "message"),
     [(0.05, 1.0, "below the reference redshift"), (0.5, 0.5, "redshift bounds")],
 )
-def test_catalog_model_rejects_invalid_integration_bounds(
-    reference_setup: ReferenceSetup,
-    minimum: float,
-    maximum: float,
-    message: str,
+def test_catalog_background_rejects_invalid_integration_bounds(
+    minimum: float, maximum: float, message: str
 ) -> None:
     catalog = ReferenceCatalog(
         frequencies=np.array([20.0, 30.0]),
@@ -792,12 +648,9 @@ def test_catalog_model_rejects_invalid_integration_bounds(
         reference_distance=475.0,
     )
     with pytest.raises(ValueError, match=message):
-        CatalogModel.from_catalog(
+        CatalogBackground(
             catalog,
-            merger_rate=mock_merger_rate,
+            rate=MOCK_EVENT_RATE,
             frequencies=np.array([20.0]),
-            num_redshift_nodes=3,
-            minimum_redshift=minimum,
-            maximum_redshift=maximum,
-            target_matches_proposal=True,
+            redshift=GaussLegendre(3, minimum, maximum),
         )
