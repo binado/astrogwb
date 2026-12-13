@@ -1,4 +1,4 @@
-r"""The amplitude statistic of the dense Gaussian likelihood.
+r"""The amplitude statistic of a Gaussian experiment.
 
 When the parameters only rescale the expected data, :math:`\boldsymbol\mu =
 x\,\boldsymbol\mu_0` with a dimensionless amplitude :math:`x`. With the total
@@ -23,11 +23,11 @@ relative variance is :math:`\mathbf w^\top\Sigma'\mathbf w`. With
 
 the inverse squared SNR :math:`\rho^{-2}` without shot noise. The variance is
 linear in :math:`\Sigma'`, so each term :math:`\Sigma^X` of
-:meth:`~astrogwb.inference.DenseGaussianLikelihood.covariance_components`
+:meth:`~astrogwb.inference.DenseGaussianExperiment.covariance_components`
 contributes :math:`\mathbf w^\top\Sigma^X\mathbf w`, and these sum to the
 variance.
 
-Only :func:`background_amplitude_weights` takes the likelihood; the estimate
+Only :func:`background_amplitude_weights` takes the experiment; the estimate
 and the variance take arrays.
 """
 
@@ -37,9 +37,11 @@ from collections.abc import Mapping
 
 import jax
 import jax.numpy as jnp
+import numpyro.distributions as dist
+from jax.scipy.linalg import cho_solve
 from jax.typing import ArrayLike
 
-from astrogwb.inference import GaussianLikelihood
+from astrogwb.inference import DenseGaussianExperiment, DiagonalGaussianExperiment
 
 __all__ = [
     "background_amplitude_estimate",
@@ -49,19 +51,24 @@ __all__ = [
 
 
 def background_amplitude_weights(
-    likelihood: GaussianLikelihood, params: Mapping[str, ArrayLike]
+    experiment: DenseGaussianExperiment | DiagonalGaussianExperiment,
+    params: Mapping[str, ArrayLike],
 ) -> jax.Array:
     r"""The weights :math:`\mathbf w = \Sigma^{-1}\boldsymbol\mu_0 / \boldsymbol\mu_0^\top\Sigma^{-1}\boldsymbol\mu_0`, ``(D,)``.
 
     Parameters
     ----------
-    likelihood
-        The likelihood; needs no data.
+    experiment
+        The experiment.
     params
         The template's parameter values, typically the fiducials.
     """
-    mean = likelihood.mean(params)
-    projected = likelihood.solve(mean, params)
+    law = experiment(params)
+    mean = law.mean
+    if isinstance(law, dist.MultivariateNormal):
+        projected = cho_solve((law.scale_tril, True), mean)
+    else:
+        projected = mean / law.variance
     return projected / (projected @ mean)
 
 
@@ -93,10 +100,10 @@ def background_amplitude_variance(
     weights
         The weights, ``(D,)``, from :func:`background_amplitude_weights`.
     covariance
-        The data's covariance, ``(D, D)``: the likelihood's
-        :meth:`~astrogwb.inference.DenseGaussianLikelihood.covariance`, or one
+        The data's covariance, ``(D, D)``: the experiment's
+        ``experiment(params).covariance_matrix``, or one
         of its
-        :meth:`~astrogwb.inference.DenseGaussianLikelihood.covariance_components`
+        :meth:`~astrogwb.inference.DenseGaussianExperiment.covariance_components`
         for that term's contribution.
     """
     weights = jnp.asarray(weights)

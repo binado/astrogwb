@@ -534,8 +534,8 @@ def test_explicit_bns_weights_at_proposal_and_shifted_support(
         cumulants(cached, fiducials, projectors),
     )
     np.testing.assert_array_equal(
-        predict(explicit, narrow).extras["total_merger_rate"],
-        predict(explicit, fiducials).extras["total_merger_rate"],
+        predict(explicit, narrow).total_merger_rate,
+        predict(explicit, fiducials).total_merger_rate,
     )
 
 

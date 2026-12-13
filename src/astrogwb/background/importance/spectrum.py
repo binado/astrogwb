@@ -301,9 +301,14 @@ def _rescaling_arrays(
         "_intrinsic": {
             name: jnp.asarray(values) for name, values in catalog.intrinsic.items()
         },
-        "_proposal_log_prob": jnp.asarray(catalog.proposal_log_prob, dtype=jnp.float64),
+        "_proposal_log_prob": (
+            jnp.zeros(catalog.num_samples)
+            if catalog.proposal_log_prob is None
+            else jnp.asarray(catalog.proposal_log_prob, dtype=jnp.float64)
+        ),
         "_log_reference_frequencies": jnp.log(jnp.asarray(catalog.frequencies)),
         "_query_log_frequencies": jnp.asarray(query_log_frequencies),
+        "_frequencies": jnp.asarray(frequencies, dtype=jnp.float64),
         "_amplitude": jnp.asarray(scale**4),
         "_redshift": jnp.asarray(redshift),
         "_redshift_weights": jnp.asarray(redshift_weights),
