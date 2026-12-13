@@ -12,7 +12,11 @@ reference redshift, face-on, and generates their intensities:
    import jax
    import numpy as np
 
-   from astrogwb.background import CatalogBackground, ReferenceCatalog
+   from astrogwb.background import (
+       CatalogBackground,
+       ReferenceCatalog,
+       ReweightedCatalogBackground,
+   )
    from astrogwb.populations import coba
    from astrogwb.waveform import WaveformConfig, waveform_generator
 
@@ -122,7 +126,7 @@ detector-name pair and ``pack`` stacks them into that layout:
    c_12 = c_13 = c_23 = np.zeros_like(frequencies)
 
    experiment = DenseGaussianExperiment(
-       model,
+       background,
        {name: load_detector(name) for name in ("E1", "E2", "E3")},
        observation_time=1.0,
    )
@@ -141,6 +145,61 @@ detector-noise, count, intensity and polarization terms; the count term needs th
 prediction's ``total_merger_rate``, scoring does not. Its no-shot-noise limit, the
 diagonal detector noise alone, is ``DiagonalGaussianExperiment``, which takes the same
 arguments without ``key``, ``num_draws`` and ``generalized_orfs``.
+
+Fixed-population cosmology analysis
+-----------------------------------
+
+With the intrinsic population fixed, the catalog background is the right model: its
+importance weights are computed once. ``grid_log_likelihood`` sweeps the experiment
+over a grid of cosmological parameters under one compilation, with every other
+parameter fixed. It takes the experiment, the packed observation and the grids, and
+returns the log likelihood with the grid axes in the order of ``grids``; a leading batch
+axis of ``observed`` follows them. ``grid_log_prior`` evaluates the prior on the same
+grid.
+
+.. code:: python
+
+   import jax.numpy as jnp
+
+   from astrogwb.inference import grid_log_likelihood
+
+   grids = {"H0": jnp.linspace(60.0, 80.0, 5), "Omega_m": jnp.linspace(0.25, 0.35, 4)}
+   fixed = {name: value for name, value in params.items() if name not in grids}
+   fixed |= {"xi_0": 1.0, "xi_n": 1.91}
+   cosmology_grid = grid_log_likelihood(experiment, observed, grids, fixed=fixed)
+   assert cosmology_grid.shape == (5, 4)
+
+Varying-population example
+--------------------------
+
+To infer the population hyperparameters, build the experiment on a
+``ReweightedCatalogBackground``. The experiment is the same and so is the call: the
+population's hyperparameters are simply more entries of ``params``.
+
+.. code:: python
+
+   varying = ReweightedCatalogBackground(
+       catalog,
+       rate=rate,
+       frequencies=frequencies,
+       redshift=GaussLegendre(64, 0.01, 20.0),
+       population=lambda p: coba.bns(p, mass_model="uniform"),
+   )
+   varying_experiment = DenseGaussianExperiment(
+       varying,
+       {name: load_detector(name) for name in ("E1", "E2", "E3")},
+       observation_time=1.0,
+   )
+   widths = {"mass_width": jnp.linspace(1.2, 1.8, 3)}
+   fixed = {name: value for name, value in params.items() if name != "mass_width"}
+   fixed |= {"xi_0": 1.0, "xi_n": 1.91}
+   population_grid = grid_log_likelihood(
+       varying_experiment, observed, widths, fixed=fixed
+   )
+   assert population_grid.shape == (3,)
+
+Inside a NumPyro model, sample the parameters, call ``experiment.background`` once
+and score ``experiment.distribution(prediction)`` against the packed observation.
 
 Any pytree implementing ``BackgroundModel`` works in place of a catalog model, for
 example a ``jax.tree_util.Partial`` of a module-level function returning a

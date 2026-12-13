@@ -129,7 +129,7 @@ class SpectralDensityModel(Protocol):            # a pytree
     def __call__(self, params, *, shot_noise: bool) -> SpectralDensityPrediction: ...
 
 
-class DenseGaussianLikelihood[M: SpectralDensityModel]:   # registered pytree
+class DenseGaussianExperiment[M: BackgroundModel]:   # registered pytree
     def __init__(self, model: M, network: Mapping[str, Detector], *,
                  frequencies, observation_time,
                  observed: Mapping[tuple[str, str], ArrayLike] | None = None,
@@ -367,7 +367,7 @@ the weights take the experiment; the estimate and the variance take arrays:
 ```
 inference/
     model.py         # SpectralDensityModel, SpectralDensityPrediction
-    gaussian.py      # DenseGaussianLikelihood, private factor and network
+    gaussian.py      # the Gaussian experiments, private factor and network
     grid.py          # grid_log_likelihood, grid_log_prior
     diagnostics.py   # sigma_shot, delta, whitened spectrum, response templates
 background/importance/

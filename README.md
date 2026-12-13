@@ -148,7 +148,7 @@ the catalog-inference and simulator-pipeline guides, and the API reference.
 
 ## Features
 
-- Analytic inspiral spectra and importance-weighted population predictions.
+- Importance-weighted population predictions from a reference catalog.
 - Detector responses, sensitivity curves, and network signal-to-noise ratios.
 - Segmented background simulations and a likelihood that includes shot noise.
 
