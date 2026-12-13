@@ -15,7 +15,9 @@ from jax.typing import ArrayLike
 from pydantic import BaseModel
 
 from astrogwb.cosmology import gw_distance_ratio, luminosity_distance
+from astrogwb.populations._handlers import Sampling
 from astrogwb.populations._types import Parameters
+from astrogwb.populations.model import Population
 from astrogwb.waveform.base import WaveformGenerator
 
 __all__ = ["ReferenceCatalog"]
@@ -51,6 +53,10 @@ def _require_quadrupole_waveform(generator: WaveformGenerator) -> None:
 
 _LUMINOSITY_DISTANCE = "luminosity_distance"
 _REDSHIFT = "redshift"
+_RESERVED_COLUMNS = frozenset({_INCLINATION_SITE, _LUMINOSITY_DISTANCE, _REDSHIFT})
+
+# Bump when the stored layout changes. Older files must be regenerated.
+FORMAT_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -74,7 +80,9 @@ class ReferenceCatalog:
         Source-frame intrinsic columns, in intensity column order.
     proposal_log_prob
         Finite joint log density of each draw under the proposal, shape
-        ``(N,)``. Use the same variables and measure as the target log density.
+        ``(N,)``, or ``None`` when the catalog was built without it. Use the
+        same variables and measure as the target log density. A catalog
+        without it cannot be reweighted.
     reference_redshift
         Redshift at which all reference waveforms were generated.
     reference_distance
@@ -85,9 +93,90 @@ class ReferenceCatalog:
     frequencies: ArrayLike
     intensity: ArrayLike
     intrinsic: Mapping[str, ArrayLike]
-    proposal_log_prob: ArrayLike
+    proposal_log_prob: ArrayLike | None
     reference_redshift: float
     reference_distance: float
+
+    @property
+    def num_samples(self) -> int:
+        """Number of draws, read from the source axis of ``intensity``."""
+        return int(np.shape(self.intensity)[1])
+
+    @classmethod
+    def from_population(
+        cls,
+        proposal: Population,
+        generator: WaveformGenerator,
+        *,
+        key: jax.Array,
+        num_samples: int,
+        sampling: Sampling = "random",
+        reference_redshift: float,
+        parameters: Parameters,
+        store_log_prob: bool = True,
+        chunk_size: int | None = None,
+    ) -> ReferenceCatalog:
+        """Draw sources from ``proposal`` and generate their reference intensity.
+
+        The reference geometry is bound here, independently of any later
+        target parameters. Every column of the proposal, stochastic or
+        deterministic, is stored, and the proposal density is its full joint
+        density over the stochastic columns, which is the measure a full-joint
+        target must use.
+
+        Parameters
+        ----------
+        proposal
+            Intrinsic population to draw from. It must not declare redshift,
+            luminosity distance or inclination columns.
+        generator
+            Waveform generator, as in :meth:`from_samples`.
+        key
+            JAX random key.
+        num_samples
+            Number of sources; a power of two for ``"sobol"``.
+        sampling
+            ``"random"`` or ``"sobol"``.
+        reference_redshift
+            Redshift all waveforms are generated at.
+        parameters
+            Reference cosmology and propagation values; must carry ``H0`` and
+            ``Omega_m``. ``xi_0`` and ``xi_n`` are optional.
+        store_log_prob
+            Keep the per-source proposal log density, which reweighting needs.
+            When false, no density is evaluated and the catalog supports only
+            direct expectations.
+        chunk_size
+            Number of sources per chunk.
+
+        Returns
+        -------
+        ReferenceCatalog
+            The catalog.
+
+        Raises
+        ------
+        ValueError
+            If the proposal draws a reserved column or the approximant is
+            unsupported.
+        """
+        if store_log_prob:
+            samples, log_prob = proposal.sample_and_log_prob(
+                key, num_samples, sampling=sampling
+            )
+        elif sampling == "sobol":
+            samples, log_prob = proposal.sample_qmc(key, num_samples), None
+        else:
+            samples, log_prob = proposal.sample(key, num_samples), None
+        return cls.from_samples(
+            generator,
+            samples,
+            intrinsic_sites=list(samples),
+            proposal_log_prob=log_prob,
+            reference_redshift=reference_redshift,
+            parameters=parameters,
+            chunk_size=chunk_size,
+        )
 
     @classmethod
     def from_samples(
@@ -96,7 +185,7 @@ class ReferenceCatalog:
         samples: Mapping[str, ArrayLike],
         *,
         intrinsic_sites: Sequence[str],
-        proposal_log_prob: ArrayLike,
+        proposal_log_prob: ArrayLike | None,
         reference_redshift: float,
         parameters: Parameters,
         chunk_size: int | None = None,
@@ -124,7 +213,8 @@ class ReferenceCatalog:
             inclination.
         proposal_log_prob
             Joint log density of each draw under the proposal, shape ``(N,)``,
-            over ``intrinsic_sites``.
+            over ``intrinsic_sites``; ``None`` for a catalog that cannot be
+            reweighted.
         reference_redshift
             Redshift all waveforms are generated at.
         parameters
@@ -141,7 +231,7 @@ class ReferenceCatalog:
         # ripplegw enables x64 only lazily, once a generator runs.
         jax.config.update("jax_enable_x64", True)
         _require_quadrupole_waveform(generator)
-        reserved = {_INCLINATION_SITE, _LUMINOSITY_DISTANCE, _REDSHIFT}
+        reserved = _RESERVED_COLUMNS
         if reserved & set(intrinsic_sites):
             raise ValueError(
                 f"intrinsic_sites must exclude {sorted(reserved)}; "
@@ -151,8 +241,8 @@ class ReferenceCatalog:
         if missing := set(intrinsic_sites) - columns.keys():
             raise ValueError(f"intrinsic_sites missing from samples: {sorted(missing)}")
         num_samples = len(next(iter(columns.values())))
-        log_prob = np.asarray(proposal_log_prob)
-        if log_prob.shape != (num_samples,):
+        log_prob = None if proposal_log_prob is None else np.asarray(proposal_log_prob)
+        if log_prob is not None and log_prob.shape != (num_samples,):
             raise ValueError(
                 f"proposal_log_prob must have shape ({num_samples},), got {log_prob.shape}"
             )
@@ -196,7 +286,7 @@ class ReferenceCatalog:
         ValueError
             If ``n`` is negative or exceeds the number of draws.
         """
-        size = int(np.shape(self.proposal_log_prob)[0])
+        size = self.num_samples
         if not 0 <= n <= size:
             raise ValueError(f"cannot take {n} draws from a catalog of {size}")
         return replace(
@@ -205,14 +295,18 @@ class ReferenceCatalog:
             intrinsic={
                 name: jnp.asarray(column)[:n] for name, column in self.intrinsic.items()
             },
-            proposal_log_prob=jnp.asarray(self.proposal_log_prob)[:n],
+            proposal_log_prob=(
+                None
+                if self.proposal_log_prob is None
+                else jnp.asarray(self.proposal_log_prob)[:n]
+            ),
         )
 
     def write(self, path: str | Path, metadata: BaseModel, **io_kwargs: Any) -> Path:
         """Write the catalog and the metadata that produced it, atomically.
 
         A thin wrapper of :func:`astrogwb.utils.io.write`, which needs the
-        ``io`` extra.
+        ``io`` extra. The file records the catalog format version.
 
         Parameters
         ----------
@@ -230,16 +324,18 @@ class ReferenceCatalog:
         """
         from astrogwb.utils.io import write
 
-        tree = {
+        tree: dict[str, Any] = {
             "frequencies": np.asarray(self.frequencies),
             "intensity": np.asarray(self.intensity),
             "intrinsic": {
                 name: np.asarray(column) for name, column in self.intrinsic.items()
             },
-            "proposal_log_prob": np.asarray(self.proposal_log_prob),
             "reference_redshift": np.float64(self.reference_redshift),
             "reference_distance": np.float64(self.reference_distance),
+            "format_version": np.int64(FORMAT_VERSION),
         }
+        if self.proposal_log_prob is not None:
+            tree["proposal_log_prob"] = np.asarray(self.proposal_log_prob)
         return write(path, tree, metadata, **io_kwargs)
 
     @classmethod
@@ -261,16 +357,27 @@ class ReferenceCatalog:
             The catalog, with NumPy array fields.
         M
             The metadata it was written with.
+
+        Raises
+        ------
+        ValueError
+            If the file is not in the current catalog format. Regenerate it.
         """
         from astrogwb.utils.io import load
 
         tree, metadata, _ = load(path, metadata_type)
         data: dict[str, Any] = dict(tree)
+        version = int(data.get("format_version", 1))
+        if version != FORMAT_VERSION:
+            raise ValueError(
+                f"catalog format version {version} is not supported "
+                f"(expected {FORMAT_VERSION}); regenerate the catalog"
+            )
         catalog = cls(
             frequencies=data["frequencies"],
             intensity=data["intensity"],
             intrinsic=dict(data["intrinsic"]),
-            proposal_log_prob=data["proposal_log_prob"],
+            proposal_log_prob=data.get("proposal_log_prob"),
             reference_redshift=float(data["reference_redshift"]),
             reference_distance=float(data["reference_distance"]),
         )

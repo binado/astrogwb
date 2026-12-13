@@ -185,6 +185,11 @@ class CatalogModel:
         """
         if target_matches_proposal != (log_prob is None):
             raise TypeError("pass either log_prob or target_matches_proposal=True")
+        if log_prob is not None and catalog.proposal_log_prob is None:
+            raise ValueError(
+                "reweighting needs the proposal density; the catalog was built "
+                "with store_log_prob=False"
+            )
         arrays = _rescaling_arrays(
             catalog,
             frequencies,
