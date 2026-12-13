@@ -19,8 +19,8 @@ import numpyro.distributions as dist
 import pytest
 from astrogwb_mock_population import (
     FIDUCIALS,
-    build_reference_catalog,
     POPULATION_PARAMS,
+    build_reference_catalog,
     build_reference_spectrum,
     uniform_source_model,
 )
@@ -89,7 +89,9 @@ def frequencies(catalog: Any) -> np.ndarray:
 
 
 @pytest.fixture(scope="module")
-def model_factory(catalog: Any, frequencies: np.ndarray) -> Callable[..., CatalogBackground]:
+def model_factory(
+    catalog: Any, frequencies: np.ndarray
+) -> Callable[..., CatalogBackground]:
     def build(target: Population | None = None) -> CatalogBackground:
         return build_reference_spectrum(catalog, frequencies=frequencies, target=target)
 
@@ -215,7 +217,9 @@ def test_second_moment_with_reweighted_masses_matches_the_held_moment_at_the_fid
     )
 
 
-def test_second_moment_is_symmetric_positive_semidefinite(model: CatalogBackground) -> None:
+def test_second_moment_is_symmetric_positive_semidefinite(
+    model: CatalogBackground,
+) -> None:
     moment = np.asarray(_second_moment(model, OFF_FIDUCIAL))
     eigenvalues = np.linalg.eigvalsh(moment)
 
@@ -533,7 +537,8 @@ def _triangle_experiment(
     model: CatalogBackground,
     detectors: Network,
     kind: type[
-        DiagonalGaussianExperiment[CatalogBackground] | DenseGaussianExperiment[CatalogBackground]
+        DiagonalGaussianExperiment[CatalogBackground]
+        | DenseGaussianExperiment[CatalogBackground]
     ] = DiagonalGaussianExperiment,
     **settings: Any,
 ) -> Any:
@@ -1004,7 +1009,8 @@ def test_amplitude_of_a_rescaled_template_is_the_scale(
 
 
 def test_amplitude_variance_without_shot_noise_is_the_inverse_squared_snr(
-    diagonal_experiment: DiagonalGaussianExperiment[CatalogBackground], network: _Network
+    diagonal_experiment: DiagonalGaussianExperiment[CatalogBackground],
+    network: _Network,
 ) -> None:
     mean = diagonal_experiment(OFF_FIDUCIAL).mean
     squared_snr = jnp.sum((mean / network.scale) ** 2)
