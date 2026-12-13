@@ -1,4 +1,4 @@
-"""Grid evaluation of a likelihood and of its prior, compiled once per structure."""
+"""Grid evaluation of an experiment's likelihood and of its prior, compiled once per structure."""
 
 from __future__ import annotations
 
@@ -11,9 +11,11 @@ import numpy as np
 import numpyro.distributions as dist
 from jax.typing import ArrayLike
 
-from .gaussian import GaussianLikelihood
+from .gaussian import DenseGaussianExperiment, DiagonalGaussianExperiment
 
 __all__ = ["grid_log_likelihood", "grid_log_prior"]
+
+type GaussianExperiment = DenseGaussianExperiment | DiagonalGaussianExperiment
 
 
 def _points(
@@ -27,19 +29,20 @@ def _points(
 def _grid_log_likelihood(
     names: tuple[str, ...],
     chunk_size: int,
-    likelihood: GaussianLikelihood,
+    experiment: GaussianExperiment,
+    observed: jax.Array,
     grids: tuple[jax.Array, ...],
     fixed: dict[str, ArrayLike],
 ) -> jax.Array:
     flat = jax.lax.map(
-        lambda point: likelihood.log_likelihood(point | fixed)[0],
+        lambda point: experiment(point | fixed).log_prob(observed),
         _points(names, grids),
         batch_size=chunk_size,
     )
     return flat.reshape(*(grid.size for grid in grids), *flat.shape[1:])
 
 
-# Built once, so every call with the same likelihood static fields and array
+# Built once, so every call with the same experiment static fields and array
 # shapes shares one compilation. `names` is static and `grids` a tuple: a dict
 # argument would be flattened in sorted-key order, losing the axes' order.
 _grid_log_likelihood_jit = jax.jit(
@@ -48,7 +51,8 @@ _grid_log_likelihood_jit = jax.jit(
 
 
 def grid_log_likelihood(
-    likelihood: GaussianLikelihood,
+    experiment: GaussianExperiment,
+    observed: ArrayLike,
     grids: Mapping[str, ArrayLike],
     *,
     fixed: Mapping[str, ArrayLike] | None = None,
@@ -58,9 +62,11 @@ def grid_log_likelihood(
 
     Parameters
     ----------
-    likelihood
-        The likelihood, a pytree argument: its arrays are traced, so another
-        catalog or data set of the same shapes reuses the compilation.
+    experiment
+        The experiment, a pytree argument: its arrays are traced, so another
+        catalog of the same shapes reuses the compilation.
+    observed
+        Packed observations, ``(..., D)``, traced.
     grids
         Values of each swept parameter.
     fixed
@@ -73,12 +79,13 @@ def grid_log_likelihood(
     -------
     jax.Array
         Shape ``(*grid sizes, *batch)``, grid axes in ``grids`` order and
-        ``batch`` the leading axes of ``likelihood.observed``.
+        ``batch`` the leading axes of ``observed``.
     """
     return _grid_log_likelihood_jit(
         names=tuple(grids),
         chunk_size=chunk_size,
-        likelihood=likelihood,
+        experiment=experiment,
+        observed=jnp.asarray(observed),
         grids=tuple(jnp.asarray(grid) for grid in grids.values()),
         fixed=dict(fixed) if fixed is not None else {},
     )
