@@ -96,7 +96,7 @@ densities cancel and only the ordered mass pair enters the ratio.
    )
    prediction = model(
        {**params, "mass_width": 1.2, "H0": 70.0, "xi_0": 1.2, "xi_n": 1.91},
-       shot_noise=True,
+       second_moment=True,
    )
 
 When the target intrinsic density matches the proposal throughout the analysis, pass
@@ -135,6 +135,6 @@ detector-noise, count, intensity and polarization terms. Its no-shot-noise limit
 the diagonal detector noise alone, is ``DiagonalGaussianLikelihood``, which takes the
 same arguments without ``key``, ``num_draws`` and ``generalized_orfs``.
 
-Any pytree implementing ``SpectralDensityModel`` works in place of a catalog model, for
+Any pytree implementing ``BackgroundModel`` works in place of a catalog model, for
 example a ``jax.tree_util.Partial`` of a module-level function returning a
-``SpectralDensityPrediction``.
+``BackgroundPrediction``.

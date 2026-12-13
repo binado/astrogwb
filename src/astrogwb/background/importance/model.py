@@ -3,7 +3,7 @@ r"""The spectral density and intensity second moment of a reference catalog.
 A :class:`CatalogModel` binds a
 :class:`~astrogwb.background.importance.catalog.ReferenceCatalog` to a target population
 on the observed grid. It implements
-:class:`~astrogwb.inference.model.SpectralDensityModel`: at every parameter
+:class:`~astrogwb.background.BackgroundModel`: at every parameter
 point it predicts the spectral density :math:`S_h(f_k) = 2\mathcal R\langle
 I(f_k)\rangle` of :mod:`astrogwb.background.importance.spectrum`, and the raw intensity
 second moment of the connected covariance,
@@ -44,8 +44,8 @@ import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
 
+from astrogwb.background.model import BackgroundPrediction
 from astrogwb.cosmology import luminosity_distance
-from astrogwb.inference.model import SpectralDensityPrediction
 from astrogwb.utils import years_to_seconds
 
 from .catalog import ReferenceCatalog
@@ -117,7 +117,7 @@ def _node_moments(
 class CatalogModel:
     r"""The spectral density and intensity second moment of a rescaled reference catalog.
 
-    A :class:`~astrogwb.inference.model.SpectralDensityModel`. Every array is a
+    A :class:`~astrogwb.background.BackgroundModel`. Every array is a
     data field, so one compilation serves every catalog of the same shape and
     callables. The callables are static. Build with :meth:`from_catalog`;
     every method is traceable.
@@ -376,31 +376,35 @@ class CatalogModel:
         """
         return self._shared(params).log_weights
 
-    def __call__(
-        self, params: Mapping[str, ArrayLike], *, shot_noise: bool = True
-    ) -> SpectralDensityPrediction:
-        """The spectral density, the intensity second moment and the extras at ``params``.
+    @property
+    def frequencies(self) -> jax.Array:
+        """The observed frequency grid in Hz, ``(F,)``."""
+        return jnp.exp(self._query_log_frequencies)
 
-        The extras are ``total_merger_rate`` (observer frame, mergers per
-        second) and ``importance_relative_ess``, both ``()``.
+    def __call__(
+        self, params: Mapping[str, ArrayLike], *, second_moment: bool = False
+    ) -> BackgroundPrediction:
+        """The spectral density, the intensity second moment and the diagnostics at ``params``.
+
+        The total merger rate is in observer-frame mergers per second. The only
+        diagnostic is ``importance_relative_ess``, ``()``.
 
         Parameters
         ----------
         params
             Model parameter values.
-        shot_noise
+        second_moment
             Whether to predict the intensity second moment; static.
         """
         shared = self._shared(params)
-        extras = {
-            "total_merger_rate": shared.total_rate,
+        diagnostics = {
             "importance_relative_ess": relative_ess(shared.log_weights),
         }
-        return SpectralDensityPrediction(
+        return BackgroundPrediction(
             self._spectral_density(shared),
-            self._intensity_second_moment(shared) if shot_noise else None,
-            extras,
+            self._intensity_second_moment(shared) if second_moment else None,
             shared.total_rate,
+            diagnostics,
         )
 
 

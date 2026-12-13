@@ -15,7 +15,7 @@ and their covariance (the paper's segment-averaged covariance) is
         + \frac{69}{71}\Gamma^{VV},
 
 with :math:`4\mathcal R\langle I_k I_l\rangle` the intensity second moment of a
-:class:`~astrogwb.inference.model.SpectralDensityModel`, which depends on the
+:class:`~astrogwb.background.BackgroundModel`, which depends on the
 parameters, and :math:`\Gamma^c` the quadrupole's combination
 (:data:`~astrogwb.waveform.intensity.QUADRUPOLE_STOKES_WEIGHTS`) of the
 network's generalized ORFs
@@ -46,6 +46,7 @@ import numpy as np
 from jax.scipy.linalg import solve_triangular
 from jax.typing import ArrayLike
 
+from astrogwb.background.model import BackgroundModel, BackgroundPrediction
 from astrogwb.detector import (
     NORMALIZED_ORF_SCALE,
     Network,
@@ -56,8 +57,6 @@ from astrogwb.detector import (
 )
 from astrogwb.utils import PairName, stack_pairs, years_to_seconds
 from astrogwb.waveform.intensity import QUADRUPOLE_STOKES_WEIGHTS, StokesPair
-
-from .model import SpectralDensityModel, SpectralDensityPrediction
 
 __all__ = [
     "DenseGaussianLikelihood",
@@ -354,13 +353,11 @@ class _CholeskyFactor(NamedTuple):
 class _Evaluation(NamedTuple):
     """A likelihood's prediction and factor at one parameter point."""
 
-    prediction: SpectralDensityPrediction
+    prediction: BackgroundPrediction
     factor: _Factor
 
 
-def _expected_data(
-    prediction: SpectralDensityPrediction, network: _Network
-) -> jax.Array:
+def _expected_data(prediction: BackgroundPrediction, network: _Network) -> jax.Array:
     r"""The mean :math:`\gamma_{ab}(f_k) S_h(f_k)` on the counted entries, ``(D,)``."""
     if prediction.spectral_density.shape != (network.num_bins,):
         raise ValueError(
@@ -371,7 +368,7 @@ def _expected_data(
 
 
 def _catalog_covariance(
-    prediction: SpectralDensityPrediction, network: _Network, overlap: jax.Array
+    prediction: BackgroundPrediction, network: _Network, overlap: jax.Array
 ) -> jax.Array:
     r"""The connected covariance :math:`[4\mathcal R\langle I_k I_l\rangle]\,\Gamma / T`, ``(D, D)``.
 
@@ -451,7 +448,7 @@ class GaussianLikelihood(Protocol):
         ...
 
 
-class _GaussianLikelihood[M: SpectralDensityModel](ABC):
+class _GaussianLikelihood[M: BackgroundModel](ABC):
     """The parts the Gaussian likelihoods share; subclasses factorize.
 
     Attributes
@@ -475,7 +472,7 @@ class _GaussianLikelihood[M: SpectralDensityModel](ABC):
         self.observed = observed
 
     @abstractmethod
-    def _factorize(self, prediction: SpectralDensityPrediction) -> _Factor:
+    def _factorize(self, prediction: BackgroundPrediction) -> _Factor:
         """The factorized Gaussian of ``prediction`` on the counted entries."""
 
     @property
@@ -501,7 +498,7 @@ class _GaussianLikelihood[M: SpectralDensityModel](ABC):
         params
             Model parameter values.
         """
-        return _expected_data(self.model(params, shot_noise=False), self._network)
+        return _expected_data(self.model(params, second_moment=False), self._network)
 
     def covariance(self, params: Mapping[str, ArrayLike]) -> jax.Array:
         r"""The total covariance :math:`C` at ``params``, ``(D, D)``; needs no data.
@@ -531,7 +528,7 @@ class _GaussianLikelihood[M: SpectralDensityModel](ABC):
 
     def _evaluate(self, params: Mapping[str, ArrayLike]) -> _Evaluation:
         """The prediction and the factorized covariance at ``params``."""
-        prediction = self.model(params, shot_noise=self._shot_noise)
+        prediction = self.model(params, second_moment=self._shot_noise)
         return _Evaluation(prediction, self._factorize(prediction))
 
     def log_likelihood(
@@ -552,7 +549,7 @@ class _GaussianLikelihood[M: SpectralDensityModel](ABC):
         if self.observed is None:
             raise ValueError("the likelihood was built without observed data")
         prediction, factor = self._evaluate(params)
-        return _log_density(factor, self.observed), prediction.extras
+        return _log_density(factor, self.observed), prediction.diagnostics
 
     def __call__(
         self, params: Mapping[str, ArrayLike]
@@ -561,7 +558,7 @@ class _GaussianLikelihood[M: SpectralDensityModel](ABC):
 
 
 @jax.tree_util.register_pytree_node_class
-class DiagonalGaussianLikelihood[M: SpectralDensityModel](_GaussianLikelihood[M]):
+class DiagonalGaussianLikelihood[M: BackgroundModel](_GaussianLikelihood[M]):
     r"""The Gaussian likelihood of one network's cross powers, detector noise alone.
 
     The limit of :class:`DenseGaussianLikelihood` without shot noise: the
@@ -634,14 +631,14 @@ class DiagonalGaussianLikelihood[M: SpectralDensityModel](_GaussianLikelihood[M]
         # Rebuilt without __init__: tracing must not reload the network.
         return cls._from_network(*children)
 
-    def _factorize(self, prediction: SpectralDensityPrediction) -> _DiagonalFactor:
+    def _factorize(self, prediction: BackgroundPrediction) -> _DiagonalFactor:
         return _DiagonalFactor(
             _expected_data(prediction, self._network), self._network.scale
         )
 
 
 @jax.tree_util.register_pytree_node_class
-class DenseGaussianLikelihood[M: SpectralDensityModel](_GaussianLikelihood[M]):
+class DenseGaussianLikelihood[M: BackgroundModel](_GaussianLikelihood[M]):
     """The dense Gaussian likelihood of one network's cross powers, with shot noise.
 
     A pytree: the model, the network's arrays, the generalized ORFs and the
@@ -825,14 +822,14 @@ class DenseGaussianLikelihood[M: SpectralDensityModel](_GaussianLikelihood[M]):
         ValueError
             If the model does not predict its merger rate.
         """
-        prediction = self.model(params, shot_noise=True)
-        if prediction.merger_rate is None:
+        prediction = self.model(params, second_moment=True)
+        if prediction.total_merger_rate is None:
             raise ValueError(
                 "the count term needs the model to predict its merger rate"
             )
         mean = _expected_data(prediction, self._network)
         seconds = self._network.observation_seconds
-        count = jnp.outer(mean, mean) / (prediction.merger_rate * seconds)
+        count = jnp.outer(mean, mean) / (prediction.total_merger_rate * seconds)
 
         def term(pairs: Sequence[StokesPair]) -> jax.Array:
             return _catalog_covariance(
@@ -847,7 +844,7 @@ class DenseGaussianLikelihood[M: SpectralDensityModel](_GaussianLikelihood[M]):
             "circular": term(_CIRCULAR_PAIRS),
         }
 
-    def _factorize(self, prediction: SpectralDensityPrediction) -> _CholeskyFactor:
+    def _factorize(self, prediction: BackgroundPrediction) -> _CholeskyFactor:
         mean = _expected_data(prediction, self._network)
         covariance = _catalog_covariance(
             prediction, self._network, self.connected_overlap
