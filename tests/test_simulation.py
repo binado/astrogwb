@@ -7,6 +7,7 @@ import re
 from collections.abc import Callable
 from pathlib import Path
 from types import MappingProxyType
+from typing import Any
 
 import h5py
 import jax
@@ -27,6 +28,7 @@ from astrogwb.background.simulation import (
     simulate,
     simulate_background,
 )
+from astrogwb.background.simulation import draw as draw_module
 from astrogwb.cosmology import FlatLCDM
 from astrogwb.detector import Network, network_pairs
 from astrogwb.populations import coba
@@ -557,3 +559,22 @@ def test_simulate_rejects_a_nonpositive_observation(
             num_segments=num_segments,
             segment_duration=segment_duration,
         )
+
+
+def test_an_equal_generator_reuses_the_compiled_projection_kernels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second, equal generator object does not trace the kernels again."""
+    _simulate(_config())
+    traces = []
+    original = draw_module._detector_strain
+
+    def counting(*args: Any, **kwargs: Any) -> jax.Array:
+        traces.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(draw_module, "_detector_strain", counting)
+
+    _simulate(_config())
+
+    assert not traces

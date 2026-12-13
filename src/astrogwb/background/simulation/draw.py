@@ -98,7 +98,6 @@ __all__ = [
     "simulate_background",
 ]
 
-type Polarizations = Callable[[Mapping[str, ArrayLike]], tuple[jax.Array, jax.Array]]
 
 #: :math:`\langle K_{ab} \rangle = I \gamma_{ab}` over this, the factor in
 #: :math:`Y_{ab} = 5 D_{ab} / T`.
@@ -192,7 +191,7 @@ def project_background(
             chunk,
             num_valid,
             geometry,
-            polarizations=generator.polarizations,
+            generator=generator,
         )
 
     spectrum = _PAIR_RESPONSE_DENOMINATOR * incoherent / observation_seconds
@@ -482,7 +481,7 @@ def _simulate_segments(
                     waveform_batch_size,
                 ),
                 geometry,
-                polarizations=generator.polarizations,
+                generator=generator,
                 num_segments=segment_batch_size,
             )
             incoherent += chunk_power
@@ -635,7 +634,7 @@ def _padded_chunks(
 
 
 def _detector_strain(
-    polarizations: Polarizations,
+    generator: WaveformGenerator,
     frequencies: jax.Array,
     sources: Mapping[str, jax.Array],
     num_valid: jax.Array,
@@ -644,7 +643,7 @@ def _detector_strain(
     """The ``(n, D, F)`` complex strain of a padded chunk; padding rows are zero."""
     untimed_sources = dict(sources)
     coa_time = untimed_sources.pop("coa_time", 0.0)
-    plus, cross = polarizations(untimed_sources)
+    plus, cross = generator.polarizations(untimed_sources)
     real = (jnp.arange(plus.shape[0]) < num_valid)[:, None]
     plus = jnp.where(real, plus, 0.0)
     cross = jnp.where(real, cross, 0.0)
@@ -676,21 +675,21 @@ def _pair_power(strain: jax.Array, geometry: _Geometry) -> jax.Array:
     return jnp.real(jnp.conj(first) * second).sum(axis=0)
 
 
-@partial(jax.jit, static_argnames="polarizations")
+@partial(jax.jit, static_argnames="generator")
 def _chunk_pair_power(
     frequencies: jax.Array,
     sources: Mapping[str, jax.Array],
     num_valid: jax.Array,
     geometry: _Geometry,
     *,
-    polarizations: Polarizations,
+    generator: WaveformGenerator,
 ) -> jax.Array:
     """The ``(P, F)`` incoherent cross-power :math:`\\sum_i K_{ab,i}` of a chunk."""
-    strain = _detector_strain(polarizations, frequencies, sources, num_valid, geometry)
+    strain = _detector_strain(generator, frequencies, sources, num_valid, geometry)
     return _pair_power(strain, geometry)
 
 
-@partial(jax.jit, static_argnames=("polarizations", "num_segments"))
+@partial(jax.jit, static_argnames=("generator", "num_segments"))
 def _chunk_pair_power_and_segment_strain(
     frequencies: jax.Array,
     sources: Mapping[str, jax.Array],
@@ -698,7 +697,7 @@ def _chunk_pair_power_and_segment_strain(
     segment_ids: jax.Array,
     geometry: _Geometry,
     *,
-    polarizations: Polarizations,
+    generator: WaveformGenerator,
     num_segments: int,
 ) -> tuple[jax.Array, jax.Array]:
     """The incoherent cross-power of a chunk and its strain summed per segment.
@@ -706,7 +705,7 @@ def _chunk_pair_power_and_segment_strain(
     Returns the ``(P, F)`` cross-power and the ``(num_segments, D, F)``
     strain, ``segment_ids`` holding the segment of each row.
     """
-    strain = _detector_strain(polarizations, frequencies, sources, num_valid, geometry)
+    strain = _detector_strain(generator, frequencies, sources, num_valid, geometry)
     per_segment = jax.ops.segment_sum(strain, segment_ids, num_segments=num_segments)
     return _pair_power(strain, geometry), per_segment
 

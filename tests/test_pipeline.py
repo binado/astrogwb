@@ -542,7 +542,7 @@ def test_noise_toggle_preserves_the_chosen_sources_and_arrival_times(
 def test_simulation_uses_the_supplied_generator_instance(population: Pool) -> None:
     @dataclasses.dataclass(frozen=True)
     class ScaledGenerator(AnalyticInspiralGenerator):
-        amplitude: float = dataclasses.field(compare=False)
+        amplitude: float
 
         def polarizations(
             self, sources: Mapping[str, ArrayLike]
@@ -552,7 +552,7 @@ def test_simulation_uses_the_supplied_generator_instance(population: Pool) -> No
 
     first = ScaledGenerator(WAVEFORM, amplitude=1.0)
     second = ScaledGenerator(WAVEFORM, amplitude=2.0)
-    assert first == second
+    assert first != second
     reference = _simulate(
         population, first, PAIR, segment_duration=60.0, waveform_batch_size=8
     )
