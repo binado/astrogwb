@@ -4,9 +4,8 @@ Predicting a background and evaluating a likelihood
 Set ``JAX_ENABLE_X64=1`` before starting Python to run the examples
 in double precision. Run the code blocks in order in the same session.
 
-A reference catalog places caller-drawn intrinsic sources at one reference redshift,
-face-on, and generates their intensities. The caller supplies the source model, the
-proposal log density of the draws and the reference redshift:
+A reference catalog places intrinsic sources drawn from a proposal population at one
+reference redshift, face-on, and generates their intensities:
 
 .. code:: python
 
@@ -35,17 +34,24 @@ proposal log density of the draws and the reference redshift:
        sampling_frequency=4096.0,
        frequency_resolution=1.0,
    )
-   population = coba.bns(params, mass_model="uniform")
-   samples, proposal_log_prob = population.sample_and_log_prob(jax.random.key(42), 1024)
-   intrinsic_sites = tuple(samples)
-   catalog = ReferenceCatalog.from_samples(
+   proposal = coba.bns(params, mass_model="uniform")
+   catalog = ReferenceCatalog.from_population(
+       proposal,
        waveform_generator(waveform),
-       samples,
-       intrinsic_sites=intrinsic_sites,
-       proposal_log_prob=proposal_log_prob,
+       key=jax.random.key(42),
+       num_samples=1024,
+       sampling="sobol",
        reference_redshift=0.01,
        parameters=params,
    )
+
+``from_population`` stores every source column of the proposal and its joint log
+density, and binds the reference cosmology at construction. Pass
+``store_log_prob=False`` for a catalog used only for direct expectations: no density is
+evaluated, and reweighting such a catalog raises. Use
+:meth:`~astrogwb.background.importance.ReferenceCatalog.from_samples` for draws made
+elsewhere. Catalog files carry a format version, and files written by an older version
+must be regenerated.
 
 A spectrum prediction uses the reference catalog, with every source placed at a common
 reference redshift and face-on, so that a source at any redshift is a rescaling of its
