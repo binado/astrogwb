@@ -31,7 +31,7 @@ merger rate in events per second and the luminosity distances in Mpc.
 
    params = {
        "H0": 67.66, "Omega_m": 0.3096,
-       "gamma": 2.35, "kappa": 4.4, "z_peak": 2.14, "local_merger_rate": 240.0,
+       "gamma": 2.35, "kappa": 4.4, "z_peak": 2.14, "R0": 240.0,
        "minimum_mass": 1.0, "mass_width": 1.5,
    }
    z_min, z_max = 0.01, 2.0
@@ -39,7 +39,7 @@ merger rate in events per second and the luminosity distances in Mpc.
 
    def merger_rate(z, p):
        return madau_dickinson_rate(
-           z, p["gamma"], p["kappa"], p["z_peak"], p["local_merger_rate"]
+           z, p["gamma"], p["kappa"], p["z_peak"], p["R0"]
        )
 
    intrinsic_key, redshift_key, draw_key, overlap_key = jax.random.split(
