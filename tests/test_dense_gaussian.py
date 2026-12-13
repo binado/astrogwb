@@ -881,6 +881,61 @@ def test_grid_log_likelihood_of_a_partial_model_matches_the_model(
     )
 
 
+def test_grid_log_likelihood_follows_the_order_of_the_grids(
+    experiment: DenseGaussianExperiment[CatalogModel], observed: jax.Array
+) -> None:
+    fixed = {name: value for name, value in FIDUCIALS.items() if name not in GRIDS}
+    swapped = dict(reversed(GRIDS.items()))
+
+    grid = grid_log_likelihood(experiment, observed, GRIDS, fixed=fixed)
+    transposed = grid_log_likelihood(experiment, observed, swapped, fixed=fixed)
+
+    assert transposed.shape == (2, 3, observed.shape[0])
+    assert_close(transposed, jnp.swapaxes(grid, 0, 1))
+
+
+@pytest.mark.parametrize("chunk_size", [1, 4, 6, 100])
+def test_grid_log_likelihood_does_not_depend_on_the_chunk_size(
+    experiment: DenseGaussianExperiment[CatalogModel],
+    observed: jax.Array,
+    chunk_size: int,
+) -> None:
+    # Six grid points: 4 leaves a remainder chunk and 100 exceeds the grid.
+    fixed = {name: value for name, value in FIDUCIALS.items() if name not in GRIDS}
+
+    assert_close(
+        grid_log_likelihood(
+            experiment, observed, GRIDS, fixed=fixed, chunk_size=chunk_size
+        ),
+        grid_log_likelihood(experiment, observed, GRIDS, fixed=fixed, chunk_size=2),
+    )
+
+
+def test_grid_log_likelihood_keeps_the_batch_axes_of_the_observations(
+    experiment: DenseGaussianExperiment[CatalogModel], observed: jax.Array
+) -> None:
+    fixed = {name: value for name, value in FIDUCIALS.items() if name not in GRIDS}
+    batch = jnp.stack([observed, 2.0 * observed])
+
+    grid = grid_log_likelihood(experiment, batch, GRIDS, fixed=fixed)
+
+    assert grid.shape == (3, 2, 2, observed.shape[0])
+    assert_close(
+        grid[:, :, 1],
+        grid_log_likelihood(experiment, 2.0 * observed, GRIDS, fixed=fixed),
+    )
+
+
+def test_grid_log_likelihood_of_a_single_observation_has_only_grid_axes(
+    experiment: DenseGaussianExperiment[CatalogModel], observed: jax.Array
+) -> None:
+    fixed = {name: value for name, value in FIDUCIALS.items() if name not in GRIDS}
+
+    grid = grid_log_likelihood(experiment, observed[0], GRIDS, fixed=fixed)
+
+    assert grid.shape == (3, 2)
+
+
 def test_grid_log_likelihood_compiles_once_for_data_of_the_same_shape(
     experiment: DenseGaussianExperiment[CatalogModel],
     observed: jax.Array,
@@ -986,3 +1041,29 @@ def test_amplitude_variance_of_the_components_sums_to_the_total(
         ),
         rel=1e-10,
     )
+
+
+def test_amplitude_weights_are_the_direct_small_matrix_solution(
+    experiment: DenseGaussianExperiment[CatalogModel],
+    diagonal_experiment: DiagonalGaussianExperiment[CatalogModel],
+) -> None:
+    for exp in (experiment, diagonal_experiment):
+        law = exp(OFF_FIDUCIAL)
+        mean = np.asarray(law.mean)
+        covariance = np.asarray(
+            law.covariance_matrix
+            if isinstance(law, dist.MultivariateNormal)
+            else np.diag(np.asarray(law.variance))
+        )
+        direct = np.linalg.solve(covariance, mean)
+        direct /= mean @ direct
+
+        weights = background_amplitude_weights(exp, OFF_FIDUCIAL)
+
+        assert_close(weights, direct)
+        assert float(weights @ mean) == pytest.approx(1.0, rel=1e-12)
+        assert float(
+            background_amplitude_variance(weights, covariance)
+        ) == pytest.approx(
+            1.0 / float(mean @ np.linalg.solve(covariance, mean)), rel=1e-8
+        )
