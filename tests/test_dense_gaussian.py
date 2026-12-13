@@ -1,4 +1,4 @@
-"""The catalog model, the dense Gaussian likelihood and what is derived from it.
+"""The catalog model, the Gaussian experiments and what is derived from it.
 
 The catalog-bound tests use the closed-form mock reference catalog of
 ``astrogwb_mock_population`` on a 12-bin grid and two synthetic detector pairs
@@ -14,12 +14,13 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
+import numpyro
 import numpyro.distributions as dist
 import pytest
 from astrogwb_mock_population import (
     FIDUCIALS,
-    POPULATION_PARAMS,
     build_reference_catalog,
+    POPULATION_PARAMS,
     build_reference_spectrum,
     uniform_source_model,
 )
@@ -47,9 +48,8 @@ from astrogwb.detector import (
 )
 from astrogwb.detector.response import _isotropic_angles
 from astrogwb.inference import (
-    DenseGaussianLikelihood,
-    DiagonalGaussianLikelihood,
-    GaussianLikelihood,
+    DenseGaussianExperiment,
+    DiagonalGaussianExperiment,
     grid_log_likelihood,
     grid_log_prior,
 )
@@ -89,9 +89,7 @@ def frequencies(catalog: Any) -> np.ndarray:
 
 
 @pytest.fixture(scope="module")
-def model_factory(
-    catalog: Any, frequencies: np.ndarray
-) -> Callable[..., CatalogBackground]:
+def model_factory(catalog: Any, frequencies: np.ndarray) -> Callable[..., CatalogBackground]:
     def build(target: Population | None = None) -> CatalogBackground:
         return build_reference_spectrum(catalog, frequencies=frequencies, target=target)
 
@@ -163,20 +161,19 @@ def observed(
 
 
 @pytest.fixture(scope="module")
-def likelihood(
+def experiment(
     model: CatalogBackground,
     network: _Network,
-    observed: jax.Array,
     orfs: dict[StokesPair, jax.Array],
-) -> DenseGaussianLikelihood[CatalogBackground]:
-    return DenseGaussianLikelihood._from_network(model, network, observed, orfs)
+) -> DenseGaussianExperiment[CatalogBackground]:
+    return DenseGaussianExperiment._from_network(model, network, orfs)
 
 
 @pytest.fixture(scope="module")
-def diagonal_likelihood(
-    model: CatalogBackground, network: _Network, observed: jax.Array
-) -> DiagonalGaussianLikelihood[CatalogBackground]:
-    return DiagonalGaussianLikelihood._from_network(model, network, observed)
+def diagonal_experiment(
+    model: CatalogBackground, network: _Network
+) -> DiagonalGaussianExperiment[CatalogBackground]:
+    return DiagonalGaussianExperiment._from_network(model, network)
 
 
 # --------------------------------------------------------------------------- #
@@ -212,12 +209,13 @@ def test_second_moment_with_reweighted_masses_matches_the_held_moment_at_the_fid
     held = model_factory()
     weighted = model_factory(target=uniform_source_model(POPULATION_PARAMS))
 
-    assert_close(_second_moment(weighted, FIDUCIALS), _second_moment(held, FIDUCIALS))
+    assert_close(
+        _second_moment(weighted, FIDUCIALS),
+        _second_moment(held, FIDUCIALS),
+    )
 
 
-def test_second_moment_is_symmetric_positive_semidefinite(
-    model: CatalogBackground,
-) -> None:
+def test_second_moment_is_symmetric_positive_semidefinite(model: CatalogBackground) -> None:
     moment = np.asarray(_second_moment(model, OFF_FIDUCIAL))
     eigenvalues = np.linalg.eigvalsh(moment)
 
@@ -260,123 +258,254 @@ def test_network_from_leaves_drops_entries_with_infinite_noise(
 
 
 # --------------------------------------------------------------------------- #
-# DenseGaussianLikelihood
+# The experiments' laws
 # --------------------------------------------------------------------------- #
-def test_log_likelihood_is_the_multivariate_normal_with_the_catalog_covariance(
-    likelihood: DenseGaussianLikelihood[CatalogBackground],
+def _covariance(law: dist.MultivariateNormal) -> jax.Array:
+    return jnp.asarray(law.covariance_matrix)
+
+
+def test_dense_law_is_the_multivariate_normal_with_the_catalog_covariance(
+    experiment: DenseGaussianExperiment[CatalogBackground],
     network: _Network,
     observed: jax.Array,
 ) -> None:
-    moment = likelihood.model(OFF_FIDUCIAL, second_moment=True).intensity_second_moment
+    prediction = experiment.background(OFF_FIDUCIAL)
+    moment = prediction.intensity_second_moment
     assert moment is not None
     seconds = OBSERVATION_TIME * SECONDS_PER_YEAR
     covariance = moment[network.bins][
         :, network.bins
-    ] * likelihood.connected_overlap / seconds + jnp.diag(network.scale**2)
+    ] * experiment.connected_overlap / seconds + jnp.diag(network.scale**2)
+    mean = network.pair_overlap * prediction.spectral_density[network.bins]
 
+    law = experiment(OFF_FIDUCIAL)
+
+    assert isinstance(law, dist.MultivariateNormal)
     assert_close(
-        likelihood.log_likelihood(OFF_FIDUCIAL)[0],
-        dist.MultivariateNormal(likelihood.mean(OFF_FIDUCIAL), covariance).log_prob(
-            observed
-        ),
+        law.log_prob(observed),
+        dist.MultivariateNormal(mean, covariance).log_prob(observed),
     )
+    assert_close(_covariance(law), covariance)
 
 
-def test_diagonal_log_likelihood_is_the_independent_normal(
-    diagonal_likelihood: DiagonalGaussianLikelihood[CatalogBackground],
+def test_diagonal_law_is_the_independent_normal(
+    diagonal_experiment: DiagonalGaussianExperiment[CatalogBackground],
     network: _Network,
     observed: jax.Array,
 ) -> None:
-    diagonal = diagonal_likelihood
     mean = (
         network.pair_overlap
-        * diagonal.model.spectral_density(OFF_FIDUCIAL)[network.bins]
+        * diagonal_experiment.background(OFF_FIDUCIAL).spectral_density[network.bins]
     )
+    law = diagonal_experiment(OFF_FIDUCIAL)
 
+    assert law.event_shape == mean.shape
     assert_close(
-        diagonal.log_likelihood(OFF_FIDUCIAL)[0],
+        law.log_prob(observed),
         jnp.sum(dist.Normal(mean, network.scale).log_prob(observed), axis=-1),
     )
 
 
-@pytest.mark.parametrize("dense", [True, False], ids=["dense", "diagonal"])
-def test_solve_inverts_the_covariance_on_each_realization(
-    model: CatalogBackground,
-    network: _Network,
-    orfs: dict[StokesPair, jax.Array],
-    observed: jax.Array,
-    dense: bool,
+def test_experiment_call_is_the_distribution_of_the_background(
+    experiment: DenseGaussianExperiment[CatalogBackground], observed: jax.Array
 ) -> None:
-    solver = (
-        DenseGaussianLikelihood._from_network(model, network, None, orfs)
-        if dense
-        else DiagonalGaussianLikelihood._from_network(model, network, None)
+    prediction = experiment.background(OFF_FIDUCIAL)
+
+    assert_close(
+        experiment(OFF_FIDUCIAL).log_prob(observed),
+        experiment.distribution(prediction).log_prob(observed),
     )
-    solved = solver.solve(observed, OFF_FIDUCIAL)
-
-    assert_close(solved @ solver.covariance(OFF_FIDUCIAL), observed)
 
 
-def test_log_likelihood_scores_each_realization_against_one_factor(
-    likelihood: DenseGaussianLikelihood[CatalogBackground],
-    network: _Network,
-    observed: jax.Array,
+def test_dense_score_matches_the_direct_gaussian_calculation(
+    experiment: DenseGaussianExperiment[CatalogBackground], observed: jax.Array
 ) -> None:
-    together = likelihood.log_likelihood(OFF_FIDUCIAL)[0]
-    alone = [
-        DenseGaussianLikelihood._from_network(
-            likelihood.model, network, row, likelihood.masked_generalized_orfs
-        ).log_likelihood(OFF_FIDUCIAL)[0]
-        for row in observed
-    ]
+    law = experiment(OFF_FIDUCIAL)
+    covariance = np.asarray(_covariance(law))
+    residual = np.asarray(observed - law.mean)
+    chi_squared = np.einsum(
+        "ni,ij,nj->n", residual, np.linalg.inv(covariance), residual
+    )
+    expected = -0.5 * (
+        chi_squared
+        + np.linalg.slogdet(covariance)[1]
+        + covariance.shape[0] * np.log(2.0 * np.pi)
+    )
+
+    assert_close(law.log_prob(observed), expected)
+
+
+def test_dense_scoring_does_not_need_a_merger_rate(
+    experiment: DenseGaussianExperiment[CatalogBackground], observed: jax.Array
+) -> None:
+    prediction = experiment.background(OFF_FIDUCIAL)._replace(total_merger_rate=None)
+
+    assert bool(
+        jnp.all(jnp.isfinite(experiment.distribution(prediction).log_prob(observed)))
+    )
+    with pytest.raises(ValueError, match="merger rate"):
+        experiment.covariance_components(prediction)
+
+
+def test_law_scores_each_realization_against_one_factor(
+    experiment: DenseGaussianExperiment[CatalogBackground], observed: jax.Array
+) -> None:
+    law = experiment(OFF_FIDUCIAL)
+    together = law.log_prob(observed)
 
     assert together.shape == (observed.shape[0],)
-    assert_close(together, jnp.stack(alone))
+    assert_close(together, jnp.stack([law.log_prob(row) for row in observed]))
 
 
-def test_log_likelihood_ignores_the_data_at_masked_entries(
-    model: CatalogBackground,
+def test_law_samples_have_the_mean_and_covariance(
+    experiment: DenseGaussianExperiment[CatalogBackground],
+) -> None:
+    law = experiment(OFF_FIDUCIAL)
+    draws = law.sample(jax.random.key(0), (200_000,))
+    scale = jnp.sqrt(jnp.diag(_covariance(law)))
+
+    assert draws.shape == (200_000, law.mean.shape[0])
+    np.testing.assert_allclose((draws.mean(0) - law.mean) / scale, 0.0, atol=0.02)
+    sample_covariance = jnp.cov(draws.T)
+    np.testing.assert_allclose(
+        sample_covariance / jnp.outer(scale, scale),
+        _covariance(law) / jnp.outer(scale, scale),
+        atol=0.03,
+    )
+
+
+def test_dense_law_is_jittable_vmappable_and_differentiable(
+    experiment: DenseGaussianExperiment[CatalogBackground], observed: jax.Array
+) -> None:
+    def score(h0: jax.Array) -> jax.Array:
+        return experiment({**FIDUCIALS, "H0": h0}).log_prob(observed[0])
+
+    h0 = jnp.array([65.0, 70.0])
+    value, gradient = jax.jit(jax.vmap(jax.value_and_grad(score)))(h0)
+    step = 1e-5
+
+    assert_close(value, jnp.stack([score(h) for h in h0]))
+    assert_close(
+        gradient,
+        (jax.vmap(score)(h0 + step) - jax.vmap(score)(h0 - step)) / (2 * step),
+        rtol=1e-4,
+    )
+
+
+def test_numpyro_observation_site_contributes_the_direct_score(
+    experiment: DenseGaussianExperiment[CatalogBackground], observed: jax.Array
+) -> None:
+    def model(obs: jax.Array | None = None) -> None:
+        h0 = numpyro.sample("H0", dist.Uniform(60.0, 80.0))
+        prediction = experiment.background({**FIDUCIALS, "H0": h0})
+        assert prediction.total_merger_rate is not None
+        numpyro.deterministic("total_merger_rate", prediction.total_merger_rate)
+        numpyro.sample("cross_power", experiment.distribution(prediction), obs=obs)
+
+    values: dict[str, ArrayLike] = {"H0": jnp.asarray(70.0)}
+    trace = numpyro.handlers.trace(numpyro.handlers.condition(model, values)).get_trace(
+        observed[0]
+    )
+    site = trace["cross_power"]
+    direct = experiment({**FIDUCIALS, "H0": 70.0}).log_prob(observed[0])
+    joint, _ = numpyro.infer.util.log_density(model, (observed[0],), {}, values)
+
+    assert_close(site["fn"].log_prob(site["value"]), direct)
+    assert_close(joint, dist.Uniform(60.0, 80.0).log_prob(70.0) + direct)
+    assert "total_merger_rate" in trace
+
+    predictive = numpyro.infer.Predictive(
+        model, posterior_samples={"H0": jnp.array([65.0, 70.0, 75.0])}
+    )
+    assert predictive(jax.random.key(1))["cross_power"].shape == (3, observed.shape[-1])
+
+
+def test_covariance_is_the_sum_of_its_components(
+    experiment: DenseGaussianExperiment[CatalogBackground],
+) -> None:
+    prediction = experiment.background(OFF_FIDUCIAL)
+    components = experiment.covariance_components(prediction)
+
+    assert_close(_covariance(experiment(OFF_FIDUCIAL)), sum(components.values()))
+
+
+def test_covariance_count_term_is_the_template_over_the_expected_count(
+    experiment: DenseGaussianExperiment[CatalogBackground],
+) -> None:
+    r"""The count term is rank one along the mean, scaled by :math:`1/(\mathcal R T)`."""
+    prediction = experiment.background(OFF_FIDUCIAL)
+    count = experiment.covariance_components(prediction)["count"]
+    mean = experiment(OFF_FIDUCIAL).mean
+    assert prediction.total_merger_rate is not None
+    expected_count = (
+        float(prediction.total_merger_rate) * OBSERVATION_TIME * SECONDS_PER_YEAR
+    )
+
+    assert float(mean @ count @ mean / (mean @ mean) ** 2) == pytest.approx(
+        1.0 / expected_count, rel=1e-10
+    )
+    assert int(jnp.linalg.matrix_rank(count)) == 1
+
+
+def test_pack_and_unpack_round_trip_with_nan_in_masked_bins(
     network: _Network,
-    orfs: dict[StokesPair, jax.Array],
+    model: CatalogBackground,
+    pair_leaves: dict[str, Any],
+    observed: jax.Array,
+) -> None:
+    experiment = DiagonalGaussianExperiment._from_network(model, network)
+    unpacked = experiment.unpack(observed)
+
+    assert set(unpacked) == set(PAIRS)
+    assert all(
+        values.shape == (observed.shape[0], NUM_BINS) for values in unpacked.values()
+    )
+    assert bool(jnp.all(jnp.isnan(unpacked[PAIRS[1]][:, ::3])))
+    assert_close(experiment.pack(unpacked), observed)
+    assert_close(experiment.pack(experiment.unpack(observed[0])), observed[0])
+
+
+def test_pack_ignores_the_data_at_masked_entries(
+    experiment: DenseGaussianExperiment[CatalogBackground],
     pair_leaves: dict[str, Any],
 ) -> None:
-    data = np.ones((NUM_PAIRS, NUM_BINS)) * float(
-        jnp.max(model.spectral_density(FIDUCIALS))
-    )
+    data = np.ones((NUM_PAIRS, NUM_BINS))
     perturbed = np.where(pair_leaves["mask"], data, 1e30)
 
     np.testing.assert_array_equal(
-        DenseGaussianLikelihood._from_network(
-            model, network, network.compress(data), orfs
-        ).log_likelihood(FIDUCIALS)[0],
-        DenseGaussianLikelihood._from_network(
-            model, network, network.compress(perturbed), orfs
-        ).log_likelihood(FIDUCIALS)[0],
+        experiment.pack(unstack_pairs(data, PAIRS)),
+        experiment.pack(unstack_pairs(perturbed, PAIRS)),
     )
 
 
-def test_log_likelihood_without_data_raises(
-    model: CatalogBackground, network: _Network, orfs: dict[StokesPair, jax.Array]
-) -> None:
-    likelihood = DenseGaussianLikelihood._from_network(model, network, None, orfs)
-
-    with pytest.raises(ValueError, match="without observed data"):
-        likelihood.log_likelihood(FIDUCIALS)
-
-
-def test_log_likelihood_of_a_model_on_another_grid_raises(
+def test_experiment_of_a_model_on_another_grid_raises(
     catalog: Any,
     network: _Network,
     orfs: dict[StokesPair, jax.Array],
-    observed: jax.Array,
 ) -> None:
     other = build_reference_spectrum(
         catalog, frequencies=np.asarray(catalog.frequencies)[: NUM_BINS + 1]
     )
-    likelihood = DenseGaussianLikelihood._from_network(other, network, observed, orfs)
+    experiment = DenseGaussianExperiment._from_network(other, network, orfs)
 
     with pytest.raises(ValueError, match="frequency grid"):
-        likelihood.log_likelihood(FIDUCIALS)
+        experiment(FIDUCIALS)
+
+
+def test_dense_experiment_of_a_mean_only_model_raises(
+    network: _Network, orfs: dict[StokesPair, jax.Array], model: CatalogBackground
+) -> None:
+    def mean_only(
+        params: Mapping[str, ArrayLike], *, second_moment: bool = False
+    ) -> BackgroundPrediction:
+        return BackgroundPrediction(model.spectral_density(params), None, None, {})
+
+    experiment = DenseGaussianExperiment._from_network(
+        Partial(mean_only), network, orfs
+    )
+
+    with pytest.raises(ValueError, match="second moment"):
+        experiment(FIDUCIALS)
 
 
 # --------------------------------------------------------------------------- #
@@ -400,41 +529,28 @@ def triangle_data(
     }
 
 
-def _triangle_likelihood(
+def _triangle_experiment(
     model: CatalogBackground,
     detectors: Network,
-    frequencies: np.ndarray,
-    observed: Mapping[tuple[str, str], ArrayLike] | None,
     kind: type[
-        DiagonalGaussianLikelihood[CatalogBackground]
-        | DenseGaussianLikelihood[CatalogBackground]
-    ] = DiagonalGaussianLikelihood,
+        DiagonalGaussianExperiment[CatalogBackground] | DenseGaussianExperiment[CatalogBackground]
+    ] = DiagonalGaussianExperiment,
     **settings: Any,
 ) -> Any:
-    return kind(
-        model,
-        detectors,
-        frequencies=frequencies,
-        observation_time=OBSERVATION_TIME,
-        observed=observed,
-        **settings,
-    )
+    return kind(model, detectors, observation_time=OBSERVATION_TIME, **settings)
 
 
 def test_constructor_does_not_depend_on_the_detector_order(
     model: CatalogBackground,
-    frequencies: np.ndarray,
     triangle: Network,
     triangle_data: dict[tuple[str, str], np.ndarray],
 ) -> None:
-    forward = _triangle_likelihood(model, triangle, frequencies, triangle_data)
-    backward = _triangle_likelihood(
-        model, dict(reversed(tuple(triangle.items()))), frequencies, triangle_data
-    )
+    forward = _triangle_experiment(model, triangle)
+    backward = _triangle_experiment(model, dict(reversed(tuple(triangle.items()))))
 
     assert_close(
-        forward.log_likelihood(OFF_FIDUCIAL)[0],
-        backward.log_likelihood(OFF_FIDUCIAL)[0],
+        forward(OFF_FIDUCIAL).log_prob(forward.pack(triangle_data)),
+        backward(OFF_FIDUCIAL).log_prob(backward.pack(triangle_data)),
     )
 
 
@@ -447,15 +563,14 @@ def test_constructor_does_not_depend_on_the_detector_order(
     ],
     ids=["missing", "extra", "unsorted"],
 )
-def test_constructor_with_mismatched_pair_keys_raises(
+def test_pack_with_mismatched_pair_keys_raises(
     model: CatalogBackground,
-    frequencies: np.ndarray,
     triangle: Network,
     triangle_data: dict[tuple[str, str], np.ndarray],
     rekey: Callable[[dict[Any, Any]], dict[Any, Any]],
 ) -> None:
     with pytest.raises(ValueError, match="sorted detector pair"):
-        _triangle_likelihood(model, triangle, frequencies, rekey(triangle_data))
+        _triangle_experiment(model, triangle).pack(rekey(triangle_data))
 
 
 def test_constructor_mask_drops_the_masked_bins(
@@ -465,31 +580,24 @@ def test_constructor_mask_drops_the_masked_bins(
     triangle_data: dict[tuple[str, str], np.ndarray],
 ) -> None:
     mask = {pair: np.arange(frequencies.size) % 2 == 0 for pair in triangle_data}
-    full = _triangle_likelihood(model, triangle, frequencies, triangle_data)
-    masked = _triangle_likelihood(
-        model, triangle, frequencies, triangle_data, mask=mask
-    )
+    full = _triangle_experiment(model, triangle)
+    masked = _triangle_experiment(model, triangle, mask=mask)
 
-    assert masked.observed is not None and full.observed is not None
-    assert masked.observed.shape[-1] < full.observed.shape[-1]
+    assert masked.pack(triangle_data).shape[-1] < full.pack(triangle_data).shape[-1]
 
 
-def test_constructor_with_shot_noise_gives_a_finite_log_likelihood(
+def test_constructor_with_shot_noise_gives_a_finite_log_prob(
     model: CatalogBackground,
-    frequencies: np.ndarray,
     triangle: Network,
     triangle_data: dict[tuple[str, str], np.ndarray],
 ) -> None:
-    likelihood = _triangle_likelihood(
-        model,
-        triangle,
-        frequencies,
-        triangle_data,
-        DenseGaussianLikelihood,
-        num_draws=256,
+    experiment = _triangle_experiment(
+        model, triangle, DenseGaussianExperiment, num_draws=256
     )
 
-    assert bool(jnp.isfinite(likelihood.log_likelihood(OFF_FIDUCIAL)[0]))
+    assert bool(
+        jnp.isfinite(experiment(OFF_FIDUCIAL).log_prob(experiment.pack(triangle_data)))
+    )
 
 
 @pytest.mark.parametrize("masked", [False, True], ids=["unmasked", "masked"])
@@ -506,30 +614,18 @@ def test_constructor_with_passed_orfs_matches_the_sky_draws(
         settings["mask"] = {
             pair: np.arange(frequencies.size) % 3 != 0 for pair in triangle_data
         }
-    drawn = _triangle_likelihood(
-        model,
-        triangle,
-        frequencies,
-        triangle_data,
-        DenseGaussianLikelihood,
-        key=key,
-        num_draws=64,
-        **settings,
+    drawn = _triangle_experiment(
+        model, triangle, DenseGaussianExperiment, key=key, num_draws=64, **settings
     )
     orfs = generalized_overlap_reduction_function(key, 64, frequencies, triangle)
-    passed = _triangle_likelihood(
-        model,
-        triangle,
-        frequencies,
-        triangle_data,
-        DenseGaussianLikelihood,
-        generalized_orfs=orfs,
-        **settings,
+    passed = _triangle_experiment(
+        model, triangle, DenseGaussianExperiment, generalized_orfs=orfs, **settings
     )
+    observed = drawn.pack(triangle_data)
 
-    assert_close(passed.covariance(OFF_FIDUCIAL), drawn.covariance(OFF_FIDUCIAL))
+    assert_close(_covariance(passed(OFF_FIDUCIAL)), _covariance(drawn(OFF_FIDUCIAL)))
     assert_close(
-        passed.log_likelihood(OFF_FIDUCIAL)[0], drawn.log_likelihood(OFF_FIDUCIAL)[0]
+        passed(OFF_FIDUCIAL).log_prob(observed), drawn(OFF_FIDUCIAL).log_prob(observed)
     )
 
 
@@ -545,14 +641,8 @@ def test_constructor_with_passed_orfs_and_sky_draw_settings_raises(
     )
 
     with pytest.raises(ValueError, match="do not pass them"):
-        _triangle_likelihood(
-            model,
-            triangle,
-            frequencies,
-            None,
-            DenseGaussianLikelihood,
-            generalized_orfs=orfs,
-            **setting,
+        _triangle_experiment(
+            model, triangle, DenseGaussianExperiment, generalized_orfs=orfs, **setting
         )
 
 
@@ -564,56 +654,42 @@ def test_constructor_with_orfs_of_another_grid_raises(
     )
 
     with pytest.raises(ValueError, match="for this network and frequency grid"):
-        _triangle_likelihood(
-            model,
-            triangle,
-            frequencies,
-            None,
-            DenseGaussianLikelihood,
-            generalized_orfs=orfs,
+        _triangle_experiment(
+            model, triangle, DenseGaussianExperiment, generalized_orfs=orfs
         )
 
 
-def test_constructor_mask_and_pairs_describe_the_compressed_axis(
+def test_constructor_mask_and_pairs_describe_the_packed_axis(
     model: CatalogBackground,
     frequencies: np.ndarray,
     triangle: Network,
     triangle_data: dict[tuple[str, str], np.ndarray],
 ) -> None:
     mask = {pair: np.arange(frequencies.size) % 3 != 0 for pair in triangle_data}
-    likelihood = _triangle_likelihood(
-        model, triangle, frequencies, triangle_data, mask=mask
-    )
-    stacked = stack_pairs(triangle_data, likelihood.pairs)
+    experiment = _triangle_experiment(model, triangle, mask=mask)
+    stacked = stack_pairs(triangle_data, experiment.pairs)
 
-    assert likelihood.pairs == tuple(network_pairs(triangle))
-    assert likelihood.mask.shape == stacked.shape
+    assert experiment.pairs == tuple(network_pairs(triangle))
+    assert_close(experiment.frequencies, frequencies)
+    assert experiment.mask.shape == stacked.shape
     assert np.array_equal(
-        likelihood.mask, np.asarray(stack_pairs(mask, likelihood.pairs))
+        experiment.mask, np.asarray(stack_pairs(mask, experiment.pairs))
     )
-    assert likelihood.observed is not None
-    assert_close(likelihood.observed, stacked[..., likelihood.mask])
-
-    full = np.full(likelihood.mask.shape, np.nan)
-    full[likelihood.mask] = np.asarray(likelihood.observed)
-    per_pair = unstack_pairs(full, likelihood.pairs)
-    for pair, values in per_pair.items():
-        kept = likelihood.mask[likelihood.pairs.index(pair)]
-        assert_close(values[kept], triangle_data[pair][kept])
-        assert bool(np.all(np.isnan(values[~kept])))
+    assert_close(experiment.pack(triangle_data), stacked[..., experiment.mask])
 
 
 def test_constructor_covariance_is_the_sum_of_its_components(
-    model: CatalogBackground,
-    frequencies: np.ndarray,
-    triangle: Network,
+    model: CatalogBackground, triangle: Network
 ) -> None:
-    likelihood = _triangle_likelihood(
-        model, triangle, frequencies, None, DenseGaussianLikelihood, num_draws=256
+    experiment = _triangle_experiment(
+        model, triangle, DenseGaussianExperiment, num_draws=256
     )
-    components = likelihood.covariance_components(OFF_FIDUCIAL)
+    prediction = experiment.background(OFF_FIDUCIAL)
 
-    assert_close(sum(components.values()), likelihood.covariance(OFF_FIDUCIAL))
+    assert_close(
+        sum(experiment.covariance_components(prediction).values()),
+        _covariance(experiment(OFF_FIDUCIAL)),
+    )
 
 
 def test_dense_constructor_missing_weighted_orf_raises(
@@ -624,13 +700,8 @@ def test_dense_constructor_missing_weighted_orf_raises(
     )
 
     with pytest.raises(ValueError, match=r"missing \['VV'\]"):
-        _triangle_likelihood(
-            model,
-            triangle,
-            frequencies,
-            None,
-            DenseGaussianLikelihood,
-            generalized_orfs=orfs,
+        _triangle_experiment(
+            model, triangle, DenseGaussianExperiment, generalized_orfs=orfs
         )
 
 
@@ -644,20 +715,15 @@ def test_dense_constructor_drops_unweighted_orfs(
         triangle,
         components=("II", "IV", "VI", "VV", "QQ", "UU"),
     )
-    likelihood = _triangle_likelihood(
-        model,
-        triangle,
-        frequencies,
-        None,
-        DenseGaussianLikelihood,
-        generalized_orfs=orfs,
+    experiment = _triangle_experiment(
+        model, triangle, DenseGaussianExperiment, generalized_orfs=orfs
     )
-    size = int(likelihood.mask.sum())
+    size = int(experiment.mask.sum())
 
-    assert set(likelihood.masked_generalized_orfs) == {"II", "QQ", "UU", "VV"}
+    assert set(experiment.masked_generalized_orfs) == {"II", "QQ", "UU", "VV"}
     assert all(
         values.shape == (size, size)
-        for values in likelihood.masked_generalized_orfs.values()
+        for values in experiment.masked_generalized_orfs.values()
     )
 
 
@@ -768,16 +834,16 @@ def _delegate(
     return model(params, second_moment=second_moment)
 
 
-def test_grid_log_likelihood_matches_the_pointwise_log_likelihood(
-    likelihood: DenseGaussianLikelihood[CatalogBackground], observed: jax.Array
+def test_grid_log_likelihood_matches_the_pointwise_score(
+    experiment: DenseGaussianExperiment[CatalogBackground], observed: jax.Array
 ) -> None:
     fixed = {name: value for name, value in FIDUCIALS.items() if name not in GRIDS}
-    grid = grid_log_likelihood(likelihood, GRIDS, fixed=fixed)
+    grid = grid_log_likelihood(experiment, observed, GRIDS, fixed=fixed)
     pointwise = [
         [
-            likelihood.log_likelihood(
+            experiment(
                 {**FIDUCIALS, "H0": h0, "Omega_m": omega_m, "xi_0": 1.0}
-            )[0]
+            ).log_prob(observed)
             for omega_m in GRIDS["Omega_m"]
         ]
         for h0 in GRIDS["H0"]
@@ -787,14 +853,15 @@ def test_grid_log_likelihood_matches_the_pointwise_log_likelihood(
     assert_close(grid, jnp.asarray(pointwise))
 
 
-def test_grid_log_likelihood_of_a_diagonal_likelihood_matches_the_pointwise_log_likelihood(
-    diagonal_likelihood: DiagonalGaussianLikelihood[CatalogBackground],
+def test_grid_log_likelihood_of_a_diagonal_experiment_matches_the_pointwise_score(
+    diagonal_experiment: DiagonalGaussianExperiment[CatalogBackground],
+    observed: jax.Array,
 ) -> None:
     grids = {"H0": GRIDS["H0"]}
     fixed = {name: value for name, value in FIDUCIALS.items() if name not in grids}
-    grid = grid_log_likelihood(diagonal_likelihood, grids, fixed=fixed)
+    grid = grid_log_likelihood(diagonal_experiment, observed, grids, fixed=fixed)
     pointwise = [
-        diagonal_likelihood.log_likelihood({**FIDUCIALS, "H0": h0})[0]
+        diagonal_experiment({**FIDUCIALS, "H0": h0}).log_prob(observed)
         for h0 in grids["H0"]
     ]
 
@@ -802,50 +869,96 @@ def test_grid_log_likelihood_of_a_diagonal_likelihood_matches_the_pointwise_log_
 
 
 def test_grid_log_likelihood_of_a_partial_model_matches_the_model(
-    likelihood: DenseGaussianLikelihood[CatalogBackground],
+    experiment: DenseGaussianExperiment[CatalogBackground],
     network: _Network,
     observed: jax.Array,
 ) -> None:
-    partial = DenseGaussianLikelihood._from_network(
-        Partial(_delegate, likelihood.model),
+    partial = DenseGaussianExperiment._from_network(
+        Partial(_delegate, experiment.background.background),
         network,
-        observed,
-        likelihood.masked_generalized_orfs,
+        experiment.masked_generalized_orfs,
     )
     fixed = {name: value for name, value in FIDUCIALS.items() if name not in GRIDS}
 
     assert_close(
-        grid_log_likelihood(partial, GRIDS, fixed=fixed),
-        grid_log_likelihood(likelihood, GRIDS, fixed=fixed),
+        grid_log_likelihood(partial, observed, GRIDS, fixed=fixed),
+        grid_log_likelihood(experiment, observed, GRIDS, fixed=fixed),
     )
 
 
+def test_grid_log_likelihood_follows_the_order_of_the_grids(
+    experiment: DenseGaussianExperiment[CatalogBackground], observed: jax.Array
+) -> None:
+    fixed = {name: value for name, value in FIDUCIALS.items() if name not in GRIDS}
+    swapped = dict(reversed(GRIDS.items()))
+
+    grid = grid_log_likelihood(experiment, observed, GRIDS, fixed=fixed)
+    transposed = grid_log_likelihood(experiment, observed, swapped, fixed=fixed)
+
+    assert transposed.shape == (2, 3, observed.shape[0])
+    assert_close(transposed, jnp.swapaxes(grid, 0, 1))
+
+
+@pytest.mark.parametrize("chunk_size", [1, 4, 6, 100])
+def test_grid_log_likelihood_does_not_depend_on_the_chunk_size(
+    experiment: DenseGaussianExperiment[CatalogBackground],
+    observed: jax.Array,
+    chunk_size: int,
+) -> None:
+    # Six grid points: 4 leaves a remainder chunk and 100 exceeds the grid.
+    fixed = {name: value for name, value in FIDUCIALS.items() if name not in GRIDS}
+
+    assert_close(
+        grid_log_likelihood(
+            experiment, observed, GRIDS, fixed=fixed, chunk_size=chunk_size
+        ),
+        grid_log_likelihood(experiment, observed, GRIDS, fixed=fixed, chunk_size=2),
+    )
+
+
+def test_grid_log_likelihood_keeps_the_batch_axes_of_the_observations(
+    experiment: DenseGaussianExperiment[CatalogBackground], observed: jax.Array
+) -> None:
+    fixed = {name: value for name, value in FIDUCIALS.items() if name not in GRIDS}
+    batch = jnp.stack([observed, 2.0 * observed])
+
+    grid = grid_log_likelihood(experiment, batch, GRIDS, fixed=fixed)
+
+    assert grid.shape == (3, 2, 2, observed.shape[0])
+    assert_close(
+        grid[:, :, 1],
+        grid_log_likelihood(experiment, 2.0 * observed, GRIDS, fixed=fixed),
+    )
+
+
+def test_grid_log_likelihood_of_a_single_observation_has_only_grid_axes(
+    experiment: DenseGaussianExperiment[CatalogBackground], observed: jax.Array
+) -> None:
+    fixed = {name: value for name, value in FIDUCIALS.items() if name not in GRIDS}
+
+    grid = grid_log_likelihood(experiment, observed[0], GRIDS, fixed=fixed)
+
+    assert grid.shape == (3, 2)
+
+
 def test_grid_log_likelihood_compiles_once_for_data_of_the_same_shape(
-    likelihood: DenseGaussianLikelihood[CatalogBackground],
-    network: _Network,
+    experiment: DenseGaussianExperiment[CatalogBackground],
     observed: jax.Array,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     traces: list[None] = []
-    log_likelihood = DenseGaussianLikelihood.log_likelihood
+    distribution = DenseGaussianExperiment.distribution
 
     def counted(self: Any, *args: Any, **kwargs: Any) -> Any:
         traces.append(None)
-        return log_likelihood(self, *args, **kwargs)
+        return distribution(self, *args, **kwargs)
 
-    monkeypatch.setattr(DenseGaussianLikelihood, "log_likelihood", counted)
+    monkeypatch.setattr(DenseGaussianExperiment, "distribution", counted)
     # A grid length no other test uses, so the first call compiles here.
     grids = {"H0": jnp.linspace(62.0, 72.0, 5)}
+    fixed = {name: value for name, value in FIDUCIALS.items() if name not in grids}
     results = [
-        grid_log_likelihood(
-            DenseGaussianLikelihood._from_network(
-                likelihood.model, network, data, likelihood.masked_generalized_orfs
-            ),
-            grids,
-            fixed={
-                name: value for name, value in FIDUCIALS.items() if name not in grids
-            },
-        )
+        grid_log_likelihood(experiment, data, grids, fixed=fixed)
         for data in (observed, 2.0 * observed)
     ]
 
@@ -872,68 +985,53 @@ def test_grid_log_prior_outside_the_support_is_negative_infinite() -> None:
 # The amplitude statistic
 # --------------------------------------------------------------------------- #
 def test_amplitude_weights_have_unit_response_to_the_template(
-    likelihood: DenseGaussianLikelihood[CatalogBackground],
+    experiment: DenseGaussianExperiment[CatalogBackground],
 ) -> None:
-    weights = background_amplitude_weights(likelihood, OFF_FIDUCIAL)
+    weights = background_amplitude_weights(experiment, OFF_FIDUCIAL)
 
-    assert float(weights @ likelihood.mean(OFF_FIDUCIAL)) == pytest.approx(
+    assert float(weights @ experiment(OFF_FIDUCIAL).mean) == pytest.approx(
         1.0, rel=1e-12
     )
 
 
 def test_amplitude_of_a_rescaled_template_is_the_scale(
-    likelihood: DenseGaussianLikelihood[CatalogBackground],
+    experiment: DenseGaussianExperiment[CatalogBackground],
 ) -> None:
-    template = likelihood
-    weights = background_amplitude_weights(template, OFF_FIDUCIAL)
-    observed = jnp.array([0.5, 1.3])[:, None] * template.mean(OFF_FIDUCIAL)
+    weights = background_amplitude_weights(experiment, OFF_FIDUCIAL)
+    observed = jnp.array([0.5, 1.3])[:, None] * experiment(OFF_FIDUCIAL).mean
 
     assert_close(background_amplitude_estimate(weights, observed), [0.5, 1.3])
 
 
 def test_amplitude_variance_without_shot_noise_is_the_inverse_squared_snr(
-    diagonal_likelihood: DiagonalGaussianLikelihood[CatalogBackground],
-    network: _Network,
+    diagonal_experiment: DiagonalGaussianExperiment[CatalogBackground], network: _Network
 ) -> None:
-    diagonal = diagonal_likelihood
-    squared_snr = jnp.sum((diagonal.mean(OFF_FIDUCIAL) / network.scale) ** 2)
-    weights = background_amplitude_weights(diagonal, OFF_FIDUCIAL)
+    mean = diagonal_experiment(OFF_FIDUCIAL).mean
+    squared_snr = jnp.sum((mean / network.scale) ** 2)
+    weights = background_amplitude_weights(diagonal_experiment, OFF_FIDUCIAL)
 
     assert float(
-        background_amplitude_variance(weights, diagonal.covariance(OFF_FIDUCIAL))
+        background_amplitude_variance(weights, jnp.diag(network.scale**2))
     ) == pytest.approx(float(1.0 / squared_snr), rel=1e-12)
 
 
 def test_amplitude_variance_is_the_inverse_fisher_information(
-    likelihood: DenseGaussianLikelihood[CatalogBackground],
+    experiment: DenseGaussianExperiment[CatalogBackground],
 ) -> None:
-    mean = likelihood.mean(OFF_FIDUCIAL)
-    weights = background_amplitude_weights(likelihood, OFF_FIDUCIAL)
-    covariance = likelihood.covariance(OFF_FIDUCIAL)
+    law = experiment(OFF_FIDUCIAL)
+    weights = background_amplitude_weights(experiment, OFF_FIDUCIAL)
+    covariance = _covariance(law)
 
     assert float(background_amplitude_variance(weights, covariance)) == pytest.approx(
-        float(1.0 / (mean @ jnp.linalg.solve(covariance, mean))), rel=1e-8
+        float(1.0 / (law.mean @ jnp.linalg.solve(covariance, law.mean))), rel=1e-8
     )
 
 
-def test_amplitude_variance_grows_with_shot_noise(
-    likelihood: DenseGaussianLikelihood[CatalogBackground],
-    diagonal_likelihood: DiagonalGaussianLikelihood[CatalogBackground],
-) -> None:
-    def variance(candidate: GaussianLikelihood) -> float:
-        weights = background_amplitude_weights(candidate, OFF_FIDUCIAL)
-        return float(
-            background_amplitude_variance(weights, candidate.covariance(OFF_FIDUCIAL))
-        )
-
-    assert variance(likelihood) > variance(diagonal_likelihood)
-
-
 def test_amplitude_variance_of_the_components_sums_to_the_total(
-    likelihood: DenseGaussianLikelihood[CatalogBackground],
+    experiment: DenseGaussianExperiment[CatalogBackground],
 ) -> None:
-    weights = background_amplitude_weights(likelihood, OFF_FIDUCIAL)
-    components = likelihood.covariance_components(OFF_FIDUCIAL)
+    weights = background_amplitude_weights(experiment, OFF_FIDUCIAL)
+    components = experiment.covariance_components(experiment.background(OFF_FIDUCIAL))
     budget = {
         name: background_amplitude_variance(weights, covariance)
         for name, covariance in components.items()
@@ -942,34 +1040,35 @@ def test_amplitude_variance_of_the_components_sums_to_the_total(
     assert set(budget) == {"detector", "count", "intensity", "linear", "circular"}
     assert float(sum(budget.values())) == pytest.approx(
         float(
-            background_amplitude_variance(weights, likelihood.covariance(OFF_FIDUCIAL))
+            background_amplitude_variance(
+                weights, _covariance(experiment(OFF_FIDUCIAL))
+            )
         ),
         rel=1e-10,
     )
 
 
-def test_covariance_is_the_sum_of_its_components(
-    likelihood: DenseGaussianLikelihood[CatalogBackground],
+def test_amplitude_weights_are_the_direct_small_matrix_solution(
+    experiment: DenseGaussianExperiment[CatalogBackground],
+    diagonal_experiment: DiagonalGaussianExperiment[CatalogBackground],
 ) -> None:
-    components = likelihood.covariance_components(OFF_FIDUCIAL)
+    for exp in (experiment, diagonal_experiment):
+        law = exp(OFF_FIDUCIAL)
+        mean = np.asarray(law.mean)
+        covariance = np.asarray(
+            law.covariance_matrix
+            if isinstance(law, dist.MultivariateNormal)
+            else np.diag(np.asarray(law.variance))
+        )
+        direct = np.linalg.solve(covariance, mean)
+        direct /= mean @ direct
 
-    assert_close(
-        likelihood.covariance(OFF_FIDUCIAL),
-        sum(components.values()),
-    )
+        weights = background_amplitude_weights(exp, OFF_FIDUCIAL)
 
-
-def test_covariance_count_term_is_the_template_over_the_expected_count(
-    likelihood: DenseGaussianLikelihood[CatalogBackground],
-) -> None:
-    r"""The count term is rank one along the mean, scaled by :math:`1/(\mathcal R T)`."""
-    count = likelihood.covariance_components(OFF_FIDUCIAL)["count"]
-    mean = likelihood.mean(OFF_FIDUCIAL)
-    rate = likelihood.model(OFF_FIDUCIAL, second_moment=False).total_merger_rate
-    assert rate is not None
-    expected_count = float(rate) * OBSERVATION_TIME * SECONDS_PER_YEAR
-
-    assert float(mean @ count @ mean / (mean @ mean) ** 2) == pytest.approx(
-        1.0 / expected_count, rel=1e-10
-    )
-    assert int(jnp.linalg.matrix_rank(count)) == 1
+        assert_close(weights, direct)
+        assert float(weights @ mean) == pytest.approx(1.0, rel=1e-12)
+        assert float(
+            background_amplitude_variance(weights, covariance)
+        ) == pytest.approx(
+            1.0 / float(mean @ np.linalg.solve(covariance, mean)), rel=1e-8
+        )

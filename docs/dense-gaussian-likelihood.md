@@ -276,19 +276,22 @@ networks. `pad_pairs`, `MAX_PAIRS` and the stacked-network contract go.
 
 ```python
 def grid_log_likelihood(
-    likelihood: DenseGaussianLikelihood,
+    experiment: DenseGaussianExperiment | DiagonalGaussianExperiment,
+    observed: ArrayLike,                 # (..., D)
     grids: Mapping[str, ArrayLike],
     *,
     fixed: Mapping[str, ArrayLike] | None = None,
     chunk_size: int = 8,
-) -> jax.Array:                          # (*grid sizes, ...realizations)
+) -> jax.Array:                          # (*grid sizes, *observation batch)
 
 
 def grid_log_prior(priors, grids, *, fixed=None) -> jax.Array:  # (*grid sizes)
 ```
 
-The body is `lax.map(likelihood.log_likelihood, points, batch_size=chunk_size)`
-under one module-level `jit`, with the likelihood a pytree argument. A notebook
+The body is `lax.map(lambda point: experiment(point | fixed).log_prob(observed),
+points, batch_size=chunk_size)` under one module-level `jit`, with the
+experiment and the observations traced arguments, so new same-shaped data or
+catalogs do not recompile. Grid axes follow the order of `grids`. A notebook
 reads:
 
 ```python
@@ -296,12 +299,13 @@ model = CatalogBackground(catalog, rate=rate, frequencies=frequencies, redshift=
 log_prior = grid_log_prior(priors, grids)
 posteriors = {
     name: grid_log_likelihood(
-        DenseGaussianLikelihood(model, network, frequencies=frequencies,
-                                observation_time=1.0, observed=data[name]),
+        experiment,
+        experiment.pack(data[name]),
         grids,
+        fixed=fixed,
     )
     + log_prior
-    for name, detectors in networks.items()
+    for name, experiment in experiments.items()
 }
 ```
 
@@ -319,22 +323,22 @@ the order of half an hour on CPU and minutes on GPU.
 ### D7. The amplitude statistic
 
 The paper's amplitude statistic lives in `astrogwb.statistics.amplitude`. Only
-the weights take the likelihood; the estimate and the variance take arrays:
+the weights take the experiment; the estimate and the variance take arrays:
 
 - The weights $\mathbf w = \Sigma^{-1}\boldsymbol\mu_0 /
   \boldsymbol\mu_0^T\Sigma^{-1}\boldsymbol\mu_0$
-  (`background_amplitude_weights(likelihood, params)`, needs no data), with
+  (`background_amplitude_weights(experiment, params)`, needs no data), with
   `params` the template's parameters, typically the fiducials.
 - The estimate $\hat x = \mathbf w^T \bar{\mathbf C}$ of each realization
   (`background_amplitude_estimate(weights, observed)`).
 - The relative variance $\mathbf w^T\Sigma'\mathbf w$ of the estimator under a
   covariance $\Sigma'$ (`background_amplitude_variance(weights, covariance)`).
-  With the likelihood's `covariance(params)` it is
+  With the experiment's `experiment(params).covariance_matrix` it is
   $1 / \boldsymbol\mu_0^T\Sigma^{-1}\boldsymbol\mu_0$, $\rho^{-2}$ without
   shot noise.
 - A variance budget is the same call mapped over `covariance_components`,
   each term contributing $\mathbf w^T\Sigma^X\mathbf w$; the terms sum to the
-  variance. It needs a `DenseGaussianLikelihood`, whose `covariance_components`
+  variance. It needs a `DenseGaussianExperiment`, whose `covariance_components`
   splits $\Sigma$ into detector noise, count ($\Gamma^{II}$, needs the model's
   `merger_rate`), intensity ($\Gamma^{II}$ less the count), linear
   ($\Gamma^{QQ}$, $\Gamma^{UU}$) and circular polarization ($\Gamma^{VV}$).
