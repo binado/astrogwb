@@ -8,6 +8,7 @@ Simulation
    :nosignatures:
 
    ~background.simulation.BackgroundDraw
+   ~background.simulation.simulate
    ~background.simulation.project_background
    ~background.simulation.simulate_background
 
