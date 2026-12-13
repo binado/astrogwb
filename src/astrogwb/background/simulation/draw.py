@@ -81,15 +81,20 @@ from jax.typing import ArrayLike
 from numpy.typing import NDArray
 
 from astrogwb.background.simulation.result import BackgroundDraw
+from astrogwb.cosmology import gw_distance_ratio
 from astrogwb.detector import Network, network_pairs
 from astrogwb.detector.projection import project_polarizations_fd
+from astrogwb.distributions.orientation import UniformCosineDistribution
 from astrogwb.frequency import bin_widths
+from astrogwb.populations import Population
 from astrogwb.populations.io import _SKY_COLUMNS as SKY_COLUMNS
+from astrogwb.rates import EventRate, GaussLegendre
 from astrogwb.utils import require_x64
 from astrogwb.waveform.base import WaveformGenerator
 
 __all__ = [
     "project_background",
+    "simulate",
     "simulate_background",
 ]
 
@@ -268,6 +273,179 @@ def simulate_background(
         num_segments,
         segment_duration,
     )
+    return _simulate_segments(
+        noise_key,
+        columns,
+        counts,
+        generator,
+        network,
+        num_segments=num_segments,
+        segment_duration=segment_duration,
+        waveform_batch_size=waveform_batch_size,
+        segment_batch_size=segment_batch_size,
+        simulate_detector_noise=simulate_detector_noise,
+    )
+
+
+@require_x64
+def simulate(
+    key: jax.Array,
+    *,
+    population: Population | Callable[[Mapping[str, ArrayLike]], Population],
+    rate: EventRate,
+    params: Mapping[str, ArrayLike],
+    redshift: GaussLegendre,
+    generator: WaveformGenerator,
+    network: Network,
+    num_segments: int,
+    segment_duration: float,
+    waveform_batch_size: int = 1024,
+    segment_batch_size: int = 1024,
+    simulate_detector_noise: bool = False,
+) -> BackgroundDraw:
+    """Simulate a background from a population and an event rate.
+
+    The Poisson mean of each segment is ``rate.total_rate(params,
+    redshift=redshift) * segment_duration``. Exactly the number of sources the
+    segment counts require are drawn: intrinsic columns from ``population``,
+    redshifts from ``rate.redshift_distribution``, luminosity distances from
+    the rate's cosmology and the modified-propagation parameters in
+    ``params``, and inclination, sky position, polarization angle and
+    coalescence phase isotropically. Arrival times are uniform in each
+    segment. Toggling ``simulate_detector_noise`` for a fixed ``key`` leaves
+    the sources unchanged.
+
+    Parameters
+    ----------
+    key
+        Typed PRNG key of the draw.
+    population
+        A bound :class:`~astrogwb.populations.Population`, or a factory bound
+        at ``params``. It supplies the source-frame intrinsic columns only.
+    rate
+        Event rate, which also fixes the redshift law and the cosmology.
+    params
+        Hyperparameter values for the rate, the cosmology and a factory.
+    redshift
+        Redshift interval of the population and of the total rate.
+    generator
+        Waveform generator for the sources.
+    network
+        Detectors keyed by name.
+    num_segments
+        Number of segments.
+    segment_duration
+        Segment length in seconds.
+    waveform_batch_size
+        Maximum waveforms per kernel call; sets cost, not the result.
+    segment_batch_size
+        Maximum segments whose coherent strain is held in memory at once; sets
+        cost, not the result.
+    simulate_detector_noise
+        Add independent detector noise to every segment.
+
+    Returns
+    -------
+    BackgroundDraw
+        The spectra, normalized by ``num_segments * segment_duration``, with
+        the event count of each segment.
+
+    Raises
+    ------
+    ValueError
+        If a count, duration or batch size is not valid, or a bin is not a
+        whole number of the segment's Fourier modes.
+    """
+    if min(waveform_batch_size, segment_batch_size) < 1:
+        raise ValueError("waveform_batch_size and segment_batch_size must be positive")
+    if num_segments < 1:
+        raise ValueError(f"num_segments must be positive; got {num_segments}")
+    if not np.isfinite(segment_duration) or segment_duration <= 0:
+        raise ValueError(f"segment_duration must be positive; got {segment_duration}")
+    if not isinstance(population, Population):
+        population = population(params)
+    count_key, source_key, noise_key = jax.random.split(key, 3)
+    mean = float(rate.total_rate(params, redshift=redshift)) * segment_duration
+    counts = np.random.default_rng(np.asarray(jax.random.key_data(count_key))).poisson(
+        mean, num_segments
+    )
+    count = int(counts.sum())
+
+    columns: dict[str, NDArray] = {}
+    if count:
+        columns = _draw_sources(
+            source_key, count, population, rate, params, redshift, segment_duration
+        )
+        generator.check_sources(columns)
+    return _simulate_segments(
+        noise_key,
+        columns,
+        counts,
+        generator,
+        network,
+        num_segments=num_segments,
+        segment_duration=segment_duration,
+        waveform_batch_size=waveform_batch_size,
+        segment_batch_size=segment_batch_size,
+        simulate_detector_noise=simulate_detector_noise,
+    )
+
+
+def _draw_sources(
+    key: jax.Array,
+    count: int,
+    population: Population,
+    rate: EventRate,
+    params: Mapping[str, ArrayLike],
+    redshift: GaussLegendre,
+    segment_duration: float,
+) -> dict[str, NDArray]:
+    """``count`` physical sources, ordered by segment, as host columns."""
+    intrinsic_key, redshift_key, *angle_keys = jax.random.split(key, 8)
+    z = rate.redshift_distribution(params, redshift=redshift).sample(
+        redshift_key, (count,)
+    )
+    distance = rate.cosmology(params).luminosity_distance(z) * gw_distance_ratio(
+        z, params
+    )
+    inclination_key, ra_key, dec_key, psi_key, phase_key, time_key = angle_keys
+    sources = {
+        **population.sample(intrinsic_key, count),
+        "redshift": z,
+        "luminosity_distance": distance,
+        "inclination": UniformCosineDistribution().sample(inclination_key, (count,)),
+        "right_ascension": jax.random.uniform(ra_key, (count,), maxval=2 * jnp.pi),
+        "declination": jnp.arcsin(jax.random.uniform(dec_key, (count,), minval=-1.0)),
+        "polarization_angle": jax.random.uniform(psi_key, (count,), maxval=jnp.pi),
+        "coa_phase": jax.random.uniform(phase_key, (count,), maxval=2 * jnp.pi),
+        "coa_time": jax.random.uniform(
+            time_key,
+            (count,),
+            minval=-segment_duration / 2,
+            maxval=segment_duration / 2,
+        ),
+    }
+    return {name: np.asarray(column) for name, column in sources.items()}
+
+
+def _simulate_segments(
+    noise_key: jax.Array,
+    columns: Mapping[str, NDArray],
+    counts: NDArray[np.int64],
+    generator: WaveformGenerator,
+    network: Network,
+    *,
+    num_segments: int,
+    segment_duration: float,
+    waveform_batch_size: int,
+    segment_batch_size: int,
+    simulate_detector_noise: bool,
+) -> BackgroundDraw:
+    """Project selected events, ordered by segment, into the segment spectra.
+
+    ``columns`` holds the events of every segment in turn, with a ``coa_time``
+    column, and ``counts`` the number in each segment.
+    """
     if counts.any():
         generator.check_sources(columns)
     frequencies = generator.frequencies

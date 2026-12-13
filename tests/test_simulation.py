@@ -24,10 +24,14 @@ from astrogwb.background.simulation import (
     BackgroundDraw,
     SimulationConfig,
     project_background,
+    simulate,
     simulate_background,
 )
+from astrogwb.cosmology import FlatLCDM
 from astrogwb.detector import Network, network_pairs
+from astrogwb.populations import coba
 from astrogwb.populations.io import read_population_file
+from astrogwb.rates import EventRate, GaussLegendre, madau_dickinson
 from astrogwb.waveform import waveform_generator
 
 SEED = 41
@@ -124,13 +128,18 @@ def test_pair_spectral_density_has_one_row_per_pair_and_frequency(
 
 def test_file_has_single_network_layout(draw: BackgroundDraw, written: Path) -> None:
     with h5py.File(written, "r") as file:
-        assert set(file) == {"frequencies", "segment_counts", "pair_spectral_density"}
+        assert set(file) == {
+            "frequencies",
+            "segment_counts",
+            "pair_spectral_density",
+        }
         assert "version" in file.attrs
         assert file.attrs["format_version"] == 2
         metadata = json.loads(file.attrs["metadata"])
         np.testing.assert_array_equal(file["frequencies"][()], draw.frequencies)
         np.testing.assert_array_equal(
-            file["pair_spectral_density"][()], draw.pair_spectral_density
+            file["pair_spectral_density"][()],
+            draw.pair_spectral_density,
         )
         np.testing.assert_array_equal(file["segment_counts"][()], draw.segment_counts)
 
@@ -453,3 +462,98 @@ def test_an_event_pool_without_a_catalogue_dataset_is_refused(
 
     with pytest.raises(ValueError, match="source_parameters"):
         read_population_file(path)
+
+
+FIDUCIALS = {
+    "H0": 67.66,
+    "Omega_m": 0.3096,
+    "gamma": 2.35,
+    "kappa": 4.4,
+    "z_peak": 2.14,
+    "R0": 1.6e5,  # inflated so short segments hold events
+    "minimum_mass": 1.0,
+    "mass_width": 1.5,
+}
+REDSHIFT = GaussLegendre(16, 0.01, 2.0)
+
+
+def _high_level(
+    *, key: int = SEED, num_segments: int = 2, noise: bool = False, **overrides: float
+) -> BackgroundDraw:
+    return simulate(
+        jax.random.key(key),
+        population=coba.bns,
+        rate=EventRate(merger_rate=madau_dickinson, cosmology=FlatLCDM),
+        params={**FIDUCIALS, **overrides},
+        redshift=REDSHIFT,
+        generator=waveform_generator(WAVEFORM),
+        network=TRIANGLE,
+        num_segments=num_segments,
+        segment_duration=SEGMENT_SECONDS,
+        simulate_detector_noise=noise,
+    )
+
+
+def test_simulate_counts_follow_the_total_rate() -> None:
+    rate = EventRate(merger_rate=madau_dickinson, cosmology=FlatLCDM)
+    expected = float(rate.total_rate(FIDUCIALS, redshift=REDSHIFT)) * SEGMENT_SECONDS
+    counts = _high_level(num_segments=256).segment_counts
+    assert counts.shape == (256,)
+    np.testing.assert_allclose(
+        counts.mean(), expected, rtol=5 * np.sqrt(1 / (256 * expected))
+    )
+
+
+def test_simulate_scales_counts_with_the_local_rate() -> None:
+    low = _high_level(num_segments=64).segment_counts.sum()
+    high = _high_level(num_segments=64, R0=4 * FIDUCIALS["R0"]).segment_counts.sum()
+    assert 3 < high / low < 5
+
+
+def test_simulate_is_reproducible_and_noise_keeps_the_realization() -> None:
+    clean, again, noisy = _high_level(), _high_level(), _high_level(noise=True)
+    np.testing.assert_array_equal(
+        clean.pair_spectral_density, again.pair_spectral_density
+    )
+    np.testing.assert_array_equal(clean.segment_counts, noisy.segment_counts)
+    assert not np.array_equal(clean.pair_spectral_density, noisy.pair_spectral_density)
+
+
+def test_simulate_accepts_a_bound_population() -> None:
+    bound = coba.bns(FIDUCIALS)
+    rate = EventRate(merger_rate=madau_dickinson, cosmology=FlatLCDM)
+    draw = simulate(
+        jax.random.key(SEED),
+        population=bound,
+        rate=rate,
+        params=FIDUCIALS,
+        redshift=REDSHIFT,
+        generator=waveform_generator(WAVEFORM),
+        network=TRIANGLE,
+        num_segments=2,
+        segment_duration=SEGMENT_SECONDS,
+    )
+    np.testing.assert_array_equal(
+        draw.pair_spectral_density, _high_level().pair_spectral_density
+    )
+
+
+@pytest.mark.parametrize(
+    ("num_segments", "segment_duration", "match"),
+    [(0, 1.0, "num_segments"), (2, 0.0, "segment_duration")],
+)
+def test_simulate_rejects_a_nonpositive_observation(
+    num_segments: int, segment_duration: float, match: str
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        simulate(
+            jax.random.key(SEED),
+            population=coba.bns,
+            rate=EventRate(merger_rate=madau_dickinson, cosmology=FlatLCDM),
+            params=FIDUCIALS,
+            redshift=REDSHIFT,
+            generator=waveform_generator(WAVEFORM),
+            network=TRIANGLE,
+            num_segments=num_segments,
+            segment_duration=segment_duration,
+        )
