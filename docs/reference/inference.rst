@@ -3,17 +3,16 @@ Inference
 
 .. currentmodule:: astrogwb
 
-Use :class:`~astrogwb.inference.DiagonalGaussianLikelihood` for detector noise
-alone and :class:`~astrogwb.inference.DenseGaussianLikelihood` to include
-background shot noise. Both take the observation time in years.
+Use :class:`~astrogwb.inference.DiagonalGaussianExperiment` for detector noise
+alone and :class:`~astrogwb.inference.DenseGaussianExperiment` to include
+background shot noise. Both take the observation time in Julian years, hold no
+observations, and return a NumPyro distribution when called at parameters.
 
 .. autosummary::
    :toctree: generated/
    :nosignatures:
 
-   ~inference.DenseGaussianLikelihood
-   ~inference.DiagonalGaussianLikelihood
-   ~inference.SpectralDensityModel
-   ~inference.SpectralDensityPrediction
+   ~inference.DenseGaussianExperiment
+   ~inference.DiagonalGaussianExperiment
    ~inference.grid_log_likelihood
    ~inference.grid_log_prior

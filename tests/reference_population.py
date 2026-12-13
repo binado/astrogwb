@@ -40,7 +40,7 @@ def reference_merger_rate_distance_and_logprob(
     ``redshift_grid`` interpolate to zero density, hence ``-inf``.
 
     ``params`` must include ``H0``, ``Omega_m``, ``gamma``, ``kappa``,
-    ``z_peak`` and ``local_merger_rate`` (in ``Gpc^-3 yr^-1``). Returns
+    ``z_peak`` and ``R0`` (in ``Gpc^-3 yr^-1``). Returns
     ``(total_merger_rate, luminosity_distance, logpdf)``; the rate is in
     mergers per second and the other two have the shape of ``redshift``.
     """
@@ -56,7 +56,7 @@ def reference_merger_rate_distance_and_logprob(
         params["gamma"],
         params["kappa"],
         params["z_peak"],
-        params["local_merger_rate"],
+        params["R0"],
     )
     unnormalized_pdf_grid = rate_grid / (1.0 + redshift_grid) * dvc_dz_grid
     integral_mpc3 = jnp.trapezoid(unnormalized_pdf_grid, redshift_grid)

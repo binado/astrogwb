@@ -23,21 +23,21 @@ merger rate in events per second and the luminosity distances in Mpc.
    from astrogwb.constants import SECONDS_PER_YEAR
    from astrogwb.detector import load_detector, network_pairs
    from astrogwb.distributions.redshift import RedshiftDistribution
-   from astrogwb.inference import DenseGaussianLikelihood, DiagonalGaussianLikelihood
+   from astrogwb.inference import DenseGaussianExperiment, DiagonalGaussianExperiment
    from astrogwb.populations import coba
    from astrogwb.rates import madau_dickinson_rate
    from astrogwb.waveform import WaveformConfig, waveform_generator
 
    params = {
        "H0": 67.66, "Omega_m": 0.3096,
-       "gamma": 2.35, "kappa": 4.4, "z_peak": 2.14, "local_merger_rate": 240.0,
+       "gamma": 2.35, "kappa": 4.4, "z_peak": 2.14, "R0": 240.0,
        "minimum_mass": 1.0, "mass_width": 1.5,
    }
    z_min, z_max = 0.01, 2.0
 
    def merger_rate(z, p):
        return madau_dickinson_rate(
-           z, p["gamma"], p["kappa"], p["z_peak"], p["local_merger_rate"]
+           z, p["gamma"], p["kappa"], p["z_peak"], p["R0"]
        )
 
    intrinsic_key, redshift_key, draw_key, overlap_key = jax.random.split(
@@ -117,28 +117,29 @@ spectrum. The likelihoods below use the individual pair rows.
    )
    strain_spectral_density = model.spectral_density(params)  # One value per frequency.
 
-Evaluate the likelihoods
-------------------------
+Score the observation
+---------------------
 
-Use ``DiagonalGaussianLikelihood`` for detector noise alone and
-``DenseGaussianLikelihood`` to include shot noise. Both take the observation
-time in years. The dense likelihood uses a small seeded set of angular draws
+Use ``DiagonalGaussianExperiment`` for detector noise alone and
+``DenseGaussianExperiment`` to include shot noise. Both take the observation
+time in Julian years. Calling an experiment at ``params`` returns a NumPyro
+distribution over one packed cross-power vector, and ``pack`` stacks the
+pair-keyed data into that layout. The dense experiment uses a small seeded set of angular draws
 to keep this example fast.
 
 .. code-block:: python
 
    observation_time = num_segments * segment_duration / SECONDS_PER_YEAR
-   detector_noise = DiagonalGaussianLikelihood(
-       model, network, frequencies=draw.frequencies,
-       observation_time=observation_time, observed=observed,
+   detector_noise = DiagonalGaussianExperiment(
+       model, network, observation_time=observation_time
    )
-   with_shot_noise = DenseGaussianLikelihood(
-       model, network, frequencies=draw.frequencies,
-       observation_time=observation_time, observed=observed,
+   with_shot_noise = DenseGaussianExperiment(
+       model, network, observation_time=observation_time,
        key=overlap_key, num_draws=256,
    )
-   print("Detector noise:", detector_noise.log_likelihood(params)[0])
-   print("With shot noise:", with_shot_noise.log_likelihood(params)[0])
+   data = detector_noise.pack(observed)
+   print("Detector noise:", detector_noise(params).log_prob(data))
+   print("With shot noise:", with_shot_noise(params).log_prob(data))
 
 For a prediction that varies the intrinsic population, see
 :doc:`../user_guide/catalog-inference`. For storing and loading simulated

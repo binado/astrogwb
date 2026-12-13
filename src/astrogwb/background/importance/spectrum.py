@@ -308,6 +308,7 @@ def _rescaling_arrays(
         ),
         "_log_reference_frequencies": jnp.log(jnp.asarray(catalog.frequencies)),
         "_query_log_frequencies": jnp.asarray(query_log_frequencies),
+        "_frequencies": jnp.asarray(frequencies, dtype=jnp.float64),
         "_amplitude": jnp.asarray(scale**4),
         "_redshift": jnp.asarray(redshift),
         "_redshift_weights": jnp.asarray(redshift_weights),

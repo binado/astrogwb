@@ -30,6 +30,7 @@ from astrogwb_mock_population import (
 from reference_population import reference_merger_rate_distance_and_logprob
 from tolerances import assert_close, assert_converges
 
+from astrogwb.cosmology import FlatLCDM
 from astrogwb.distributions.interpolated import InterpolatedDistribution
 from astrogwb.distributions.mass import (
     MaxOfTwoNormalsDistribution,
@@ -37,7 +38,7 @@ from astrogwb.distributions.mass import (
 )
 from astrogwb.distributions.orientation import UniformCosineDistribution
 from astrogwb.distributions.redshift.base import RedshiftDistribution
-from astrogwb.rates import total_merger_rate
+from astrogwb.rates import EventRate, GaussLegendre
 
 #: Redshifts to evaluate at: interior to the grid, and not on a node.
 SAMPLE_REDSHIFTS = jnp.array([0.5, 1.234, 3.7, 12.0, 19.5])
@@ -380,12 +381,8 @@ def test_total_merger_rate_by_quadrature_matches_the_distribution() -> None:
         )
         for n in grid_sizes
     ]
-    quadrature = total_merger_rate(
-        Z_MIN,
-        Z_MAX,
-        distributions[-1].merger_rate,
-        FIDUCIALS["H0"],
-        FIDUCIALS["Omega_m"],
+    quadrature = EventRate(mock_merger_rate, FlatLCDM).total_rate(
+        FIDUCIALS, redshift=GaussLegendre(64, Z_MIN, Z_MAX)
     )
     # The distribution's own normalization uses a trapezoid rule on the grid,
     # so it converges at second order to the Gauss-Legendre quadrature rate.
