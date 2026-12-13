@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from astrogwb.background.analytic import (
-    JointMassFunction,
-    PopulationFunction,
-    inspiral_spectral_density,
+from astrogwb.background.importance import (
+    CatalogBackground,
+    ReferenceCatalog,
+    ReweightedCatalogBackground,
 )
 from astrogwb.background.model import BackgroundModel, BackgroundPrediction
 from astrogwb.background.snr import (
@@ -22,11 +22,11 @@ from astrogwb.background.spectral import (
 __all__ = [
     "BackgroundModel",
     "BackgroundPrediction",
-    "JointMassFunction",
-    "PopulationFunction",
+    "CatalogBackground",
+    "ReferenceCatalog",
+    "ReweightedCatalogBackground",
     "characteristic_noise",
     "characteristic_strain",
-    "inspiral_spectral_density",
     "omega_gw_from_spectral_density",
     "spectral_density_from_omega_gw",
     "spectral_snr",

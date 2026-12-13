@@ -22,8 +22,9 @@ import numpyro
 import numpyro.distributions as dist
 from jax.typing import ArrayLike
 
-from astrogwb.background.importance import CatalogModel, ReferenceCatalog
+from astrogwb.background.importance import CatalogBackground, ReferenceCatalog
 from astrogwb.constants import ISCO_ALPHA
+from astrogwb.cosmology import FlatLCDM
 from astrogwb.distributions.orientation import UniformCosineDistribution
 from astrogwb.distributions.redshift.base import RedshiftDistribution
 from astrogwb.populations import Population, coba
@@ -32,7 +33,7 @@ from astrogwb.populations._handlers import (
     sample_and_logprob,
     sample_sources_qmc,
 )
-from astrogwb.rates import madau_dickinson_rate
+from astrogwb.rates import EventRate, GaussLegendre, madau_dickinson_rate
 from astrogwb.waveform import (
     WaveformConfig,
     WaveformGenerator,
@@ -315,17 +316,7 @@ INTRINSIC_DENSITY_SITES: tuple[str, ...] = (
 )
 
 #: Redshift nodes of the mock spectra: enough for a smooth kernel on the window.
-NUM_REDSHIFT_NODES = 24
-
-
-def uniform_bns_log_prob(
-    intrinsic: Mapping[str, jax.Array], params: Mapping[str, ArrayLike]
-) -> jax.Array:
-    """Joint density of two ordered, independently uniform component masses."""
-    primary, secondary = (intrinsic[name] for name in INTRINSIC_DENSITY_SITES)
-    low, width = params["minimum_mass"], params["mass_width"]
-    support = (low <= secondary) & (secondary <= primary) & (primary <= low + width)
-    return jnp.where(support, jnp.log(2.0) - 2.0 * jnp.log(width), -jnp.inf)
+NUM_REDSHIFT_NODES = 64
 
 
 def draw_bns_sources(
@@ -355,13 +346,15 @@ def bns_reference_catalog(
     *,
     reference_redshift: float = Z_MIN,
 ) -> ReferenceCatalog:
-    """The reference catalog of ``samples``, weighted on the ordered mass pair."""
-    intrinsic = {name: jnp.asarray(samples[name]) for name in INTRINSIC_DENSITY_SITES}
+    """The reference catalog of ``samples``, scored on the full joint density."""
+    intrinsic = {
+        name: jnp.asarray(v) for name, v in samples.items() if name != "inclination"
+    }
     return ReferenceCatalog.from_samples(
         generator,
         samples,
-        intrinsic_sites=INTRINSIC_DENSITY_SITES,
-        proposal_log_prob=uniform_bns_log_prob(intrinsic, parameters),
+        intrinsic_sites=list(intrinsic),
+        proposal_log_prob=uniform_source_model(parameters).log_prob(intrinsic),
         reference_redshift=reference_redshift,
         parameters=parameters,
     )
@@ -389,24 +382,24 @@ def build_reference_catalog(
     )
 
 
+#: The mock rate in the flat-LambdaCDM cosmology.
+MOCK_EVENT_RATE = EventRate(merger_rate=mock_merger_rate, cosmology=FlatLCDM)
+
+
 def build_reference_spectrum(
     catalog: ReferenceCatalog,
     *,
-    merger_rate: MergerRate,
     frequencies: ArrayLike | None = None,
-    reweight_masses: bool = True,
+    target: Population | None = None,
     num_redshift_nodes: int = NUM_REDSHIFT_NODES,
     minimum_redshift: float = Z_MIN,
     maximum_redshift: float = Z_MAX,
-) -> CatalogModel:
-    """The mock reference catalog bound to its ordered uniform BNS target."""
-    return CatalogModel.from_catalog(
+) -> CatalogBackground:
+    """The mock reference catalog bound to the mock rate and a fixed ``target``."""
+    return CatalogBackground(
         catalog,
-        merger_rate=merger_rate,
+        rate=MOCK_EVENT_RATE,
         frequencies=catalog.frequencies if frequencies is None else frequencies,
-        num_redshift_nodes=num_redshift_nodes,
-        minimum_redshift=minimum_redshift,
-        maximum_redshift=maximum_redshift,
-        log_prob=uniform_bns_log_prob if reweight_masses else None,
-        target_matches_proposal=not reweight_masses,
+        redshift=GaussLegendre(num_redshift_nodes, minimum_redshift, maximum_redshift),
+        target=target,
     )

@@ -65,8 +65,8 @@ Sec. 2.6.
   `shot_noise_coverage`) evaluates on a 1-2 dimensional grid. None uses NUTS or
   gradients.
 - `shot_noise_coverage` scores 1000 injections at every grid point.
-- The paper notebooks set `target_matches_proposal=True`, so the importance
-  weights are one and the catalog Gram matrix is constant.
+- The paper notebooks use `CatalogBackground` without a `target`, so the
+  importance weights are one and the catalog Gram matrix is constant.
 - Fiducial grid: $F = 199$ bins, 1 Hz from 2 to 200 Hz (`[ensembles.fiducial]`,
   i.e. `[waveforms.default]`); the estimates below were made at the earlier
   $F \simeq 400$ to 2048 Hz. Pairs per network: ET-triangle 3, ET-triangle +
@@ -129,7 +129,7 @@ class SpectralDensityModel(Protocol):            # a pytree
     def __call__(self, params, *, shot_noise: bool) -> SpectralDensityPrediction: ...
 
 
-class DenseGaussianLikelihood[M: SpectralDensityModel]:   # registered pytree
+class DenseGaussianExperiment[M: BackgroundModel]:   # registered pytree
     def __init__(self, model: M, network: Mapping[str, Detector], *,
                  frequencies, observation_time,
                  observed: Mapping[tuple[str, str], ArrayLike] | None = None,
@@ -152,7 +152,7 @@ resolves the network, builds the noise scale and ORFs and draws the
 connected overlap once, outside JAX transformations: one compilation per
 structure and shape serves every model and data set.
 
-The model is any pytree implementing the protocol: `CatalogModel`
+The model is any pytree implementing the protocol: `CatalogBackground`
 (`astrogwb.background.importance.model`), or a `jax.tree_util.Partial` of a module-level
 function. `extras` keeps what the notebooks already plot.
 
@@ -190,19 +190,20 @@ def node_moment(index, weights, gram):    # index (F,), weights (F, 2)
 
 The redshift nodes and the reference redshift are fixed, so the query
 frequencies $f_k s_z$, and with them $(i_k, t_k)$, do not depend on
-$\Lambda$: they are formed once, in `CatalogModel.from_catalog`. Queries above the
+$\Lambda$: they are formed once, in `CatalogBackground.__init__`. Queries above the
 reference grid get zero weights, matching `jnp.interp(..., right=0.0)`; queries
 below it clamp to the first reference value, matching `jnp.interp`'s default.
 
-With `target_matches_proposal=True`, $G$ is constant too, so the node
-moments $s_z^8 W_z G W_z^T$, `(Z, F, F)` (41 MB at $Z = 32$, $F = 400$), are
-formed once in `from_catalog`, and the second moment at each point is one
-contraction with the $\Lambda$-dependent kernel, $Z F^2 \simeq 5$ Mflop. The gather
-above runs per point only when the importance weights vary.
+The target is fixed at construction, with unit weights when there is none, so
+$G$ is constant too. The node moments $s_z^8 W_z G W_z^T$, `(Z, F, F)` (41 MB at
+$Z = 32$, $F = 400$), are formed once by `CatalogBackground.prepare(second_moment=True)`,
+and skipped when only the mean is needed. The second moment at each point is one
+contraction with the $\Lambda$-dependent kernel, $Z F^2 \simeq 5$ Mflop. Per-point
+reweighting, where the gather above runs at every point, is a separate class.
 
 What is independent of both $\Lambda$ and the network is built once and shared
-by reference: the catalog arrays and the Gram matrix $G$ on `CatalogModel`
-(every network's likelihood holds the same model, so the device buffers are not
+by reference: the catalog arrays on `CatalogBackground` and the node moments on its
+prepared moments (every network's likelihood holds the same model, so the device buffers are not
 copied), and the response draws when every network is sampled from one key.
 
 ### D3. Generalized ORFs: sky Monte Carlo, once per network
@@ -294,7 +295,7 @@ catalogs do not recompile. Grid axes follow the order of `grids`. A notebook
 reads:
 
 ```python
-model = CatalogModel.from_catalog(...)
+model = CatalogBackground(catalog, rate=rate, frequencies=frequencies, redshift=redshift)
 log_prior = grid_log_prior(priors, grids)
 posteriors = {
     name: grid_log_likelihood(
@@ -366,11 +367,11 @@ the weights take the experiment; the estimate and the variance take arrays:
 ```
 inference/
     model.py         # SpectralDensityModel, SpectralDensityPrediction
-    gaussian.py      # DenseGaussianLikelihood, private factor and network
+    gaussian.py      # the Gaussian experiments, private factor and network
     grid.py          # grid_log_likelihood, grid_log_prior
     diagnostics.py   # sigma_shot, delta, whitened spectrum, response templates
 background/importance/
-    model.py         # CatalogModel, sparse node moments
+    model.py         # CatalogBackground, sparse node moments
     diagnostics.py   # relative ESS, amplitude cumulants
 detector/response.py # generalized_overlap_reduction_function, pair_response
 ```

@@ -13,17 +13,6 @@ Prediction protocol
    ~background.BackgroundModel
    ~background.BackgroundPrediction
 
-Analytic spectra
-----------------
-
-.. autosummary::
-   :toctree: generated/
-   :nosignatures:
-
-   ~background.inspiral_spectral_density
-   ~background.analytic.PopulationFunction
-   ~background.analytic.JointMassFunction
-
 Spectral conversions
 --------------------
 

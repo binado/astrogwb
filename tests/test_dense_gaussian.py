@@ -19,16 +19,20 @@ import numpyro.distributions as dist
 import pytest
 from astrogwb_mock_population import (
     FIDUCIALS,
+    POPULATION_PARAMS,
     build_reference_catalog,
     build_reference_spectrum,
-    mock_merger_rate,
+    uniform_source_model,
 )
 from jax.tree_util import Partial
 from jax.typing import ArrayLike
 from tolerances import assert_close
 
 from astrogwb.background import BackgroundPrediction
-from astrogwb.background.importance.model import CatalogModel, _interpolation_weights
+from astrogwb.background.importance.model import (
+    CatalogBackground,
+    _interpolation_weights,
+)
 from astrogwb.background.importance.spectrum import (
     INCLINATION_MEAN,
     INCLINATION_RAW_SECOND_MOMENT,
@@ -50,6 +54,7 @@ from astrogwb.inference import (
     grid_log_prior,
 )
 from astrogwb.inference.gaussian import _Network
+from astrogwb.populations import Population
 from astrogwb.statistics import (
     background_amplitude_estimate,
     background_amplitude_variance,
@@ -84,20 +89,17 @@ def frequencies(catalog: Any) -> np.ndarray:
 
 
 @pytest.fixture(scope="module")
-def model_factory(catalog: Any, frequencies: np.ndarray) -> Callable[..., CatalogModel]:
-    def build(reweight_masses: bool = False) -> CatalogModel:
-        return build_reference_spectrum(
-            catalog,
-            merger_rate=mock_merger_rate,
-            frequencies=frequencies,
-            reweight_masses=reweight_masses,
-        )
+def model_factory(
+    catalog: Any, frequencies: np.ndarray
+) -> Callable[..., CatalogBackground]:
+    def build(target: Population | None = None) -> CatalogBackground:
+        return build_reference_spectrum(catalog, frequencies=frequencies, target=target)
 
     return build
 
 
 @pytest.fixture(scope="module")
-def model(model_factory: Callable[..., CatalogModel]) -> CatalogModel:
+def model(model_factory: Callable[..., CatalogBackground]) -> CatalogBackground:
     return model_factory()
 
 
@@ -114,7 +116,7 @@ def keyed_draws(response_draws: jax.Array) -> dict[tuple[str, str], jax.Array]:
 
 
 @pytest.fixture(scope="module")
-def pair_leaves(model: CatalogModel) -> dict[str, Any]:
+def pair_leaves(model: CatalogBackground) -> dict[str, Any]:
     """Scale, ORF and mask of two pairs; the second pair drops every third bin."""
     typical = float(jnp.max(model.spectral_density(FIDUCIALS)))
     rng = np.random.default_rng(0)
@@ -152,7 +154,7 @@ def orfs(network: _Network, response_draws: jax.Array) -> dict[StokesPair, jax.A
 
 @pytest.fixture(scope="module")
 def observed(
-    model: CatalogModel, pair_leaves: dict[str, Any], network: _Network
+    model: CatalogBackground, pair_leaves: dict[str, Any], network: _Network
 ) -> jax.Array:
     """Three realizations about the fiducial mean, on the counted entries, ``(3, D)``."""
     mean = pair_leaves["pair_overlap"] * np.asarray(model.spectral_density(FIDUCIALS))
@@ -162,17 +164,17 @@ def observed(
 
 @pytest.fixture(scope="module")
 def experiment(
-    model: CatalogModel,
+    model: CatalogBackground,
     network: _Network,
     orfs: dict[StokesPair, jax.Array],
-) -> DenseGaussianExperiment[CatalogModel]:
+) -> DenseGaussianExperiment[CatalogBackground]:
     return DenseGaussianExperiment._from_network(model, network, orfs)
 
 
 @pytest.fixture(scope="module")
 def diagonal_experiment(
-    model: CatalogModel, network: _Network
-) -> DiagonalGaussianExperiment[CatalogModel]:
+    model: CatalogBackground, network: _Network
+) -> DiagonalGaussianExperiment[CatalogBackground]:
     return DiagonalGaussianExperiment._from_network(model, network)
 
 
@@ -194,21 +196,31 @@ def test_interpolation_weights_reproduce_jnp_interp_inside_and_outside_the_grid(
     )
 
 
+def _second_moment(
+    model: CatalogBackground, params: Mapping[str, ArrayLike]
+) -> jax.Array:
+    moment = model(params, second_moment=True).intensity_second_moment
+    assert moment is not None
+    return moment
+
+
 def test_second_moment_with_reweighted_masses_matches_the_held_moment_at_the_fiducials(
-    model_factory: Callable[..., CatalogModel],
+    model_factory: Callable[..., CatalogBackground],
 ) -> None:
     """At the fiducials every weight is one, so both paths are the same moment."""
     held = model_factory()
-    weighted = model_factory(reweight_masses=True)
+    weighted = model_factory(target=uniform_source_model(POPULATION_PARAMS))
 
     assert_close(
-        weighted.intensity_second_moment(FIDUCIALS),
-        held.intensity_second_moment(FIDUCIALS),
+        _second_moment(weighted, FIDUCIALS),
+        _second_moment(held, FIDUCIALS),
     )
 
 
-def test_second_moment_is_symmetric_positive_semidefinite(model: CatalogModel) -> None:
-    moment = np.asarray(model.intensity_second_moment(OFF_FIDUCIAL))
+def test_second_moment_is_symmetric_positive_semidefinite(
+    model: CatalogBackground,
+) -> None:
+    moment = np.asarray(_second_moment(model, OFF_FIDUCIAL))
     eigenvalues = np.linalg.eigvalsh(moment)
 
     assert_close(moment, moment.T)
@@ -257,7 +269,7 @@ def _covariance(law: dist.MultivariateNormal) -> jax.Array:
 
 
 def test_dense_law_is_the_multivariate_normal_with_the_catalog_covariance(
-    experiment: DenseGaussianExperiment[CatalogModel],
+    experiment: DenseGaussianExperiment[CatalogBackground],
     network: _Network,
     observed: jax.Array,
 ) -> None:
@@ -281,7 +293,7 @@ def test_dense_law_is_the_multivariate_normal_with_the_catalog_covariance(
 
 
 def test_diagonal_law_is_the_independent_normal(
-    diagonal_experiment: DiagonalGaussianExperiment[CatalogModel],
+    diagonal_experiment: DiagonalGaussianExperiment[CatalogBackground],
     network: _Network,
     observed: jax.Array,
 ) -> None:
@@ -299,7 +311,7 @@ def test_diagonal_law_is_the_independent_normal(
 
 
 def test_experiment_call_is_the_distribution_of_the_background(
-    experiment: DenseGaussianExperiment[CatalogModel], observed: jax.Array
+    experiment: DenseGaussianExperiment[CatalogBackground], observed: jax.Array
 ) -> None:
     prediction = experiment.background(OFF_FIDUCIAL)
 
@@ -310,7 +322,7 @@ def test_experiment_call_is_the_distribution_of_the_background(
 
 
 def test_dense_score_matches_the_direct_gaussian_calculation(
-    experiment: DenseGaussianExperiment[CatalogModel], observed: jax.Array
+    experiment: DenseGaussianExperiment[CatalogBackground], observed: jax.Array
 ) -> None:
     law = experiment(OFF_FIDUCIAL)
     covariance = np.asarray(_covariance(law))
@@ -328,7 +340,7 @@ def test_dense_score_matches_the_direct_gaussian_calculation(
 
 
 def test_dense_scoring_does_not_need_a_merger_rate(
-    experiment: DenseGaussianExperiment[CatalogModel], observed: jax.Array
+    experiment: DenseGaussianExperiment[CatalogBackground], observed: jax.Array
 ) -> None:
     prediction = experiment.background(OFF_FIDUCIAL)._replace(total_merger_rate=None)
 
@@ -340,7 +352,7 @@ def test_dense_scoring_does_not_need_a_merger_rate(
 
 
 def test_law_scores_each_realization_against_one_factor(
-    experiment: DenseGaussianExperiment[CatalogModel], observed: jax.Array
+    experiment: DenseGaussianExperiment[CatalogBackground], observed: jax.Array
 ) -> None:
     law = experiment(OFF_FIDUCIAL)
     together = law.log_prob(observed)
@@ -350,7 +362,7 @@ def test_law_scores_each_realization_against_one_factor(
 
 
 def test_law_samples_have_the_mean_and_covariance(
-    experiment: DenseGaussianExperiment[CatalogModel],
+    experiment: DenseGaussianExperiment[CatalogBackground],
 ) -> None:
     law = experiment(OFF_FIDUCIAL)
     draws = law.sample(jax.random.key(0), (200_000,))
@@ -367,7 +379,7 @@ def test_law_samples_have_the_mean_and_covariance(
 
 
 def test_dense_law_is_jittable_vmappable_and_differentiable(
-    experiment: DenseGaussianExperiment[CatalogModel], observed: jax.Array
+    experiment: DenseGaussianExperiment[CatalogBackground], observed: jax.Array
 ) -> None:
     def score(h0: jax.Array) -> jax.Array:
         return experiment({**FIDUCIALS, "H0": h0}).log_prob(observed[0])
@@ -385,7 +397,7 @@ def test_dense_law_is_jittable_vmappable_and_differentiable(
 
 
 def test_numpyro_observation_site_contributes_the_direct_score(
-    experiment: DenseGaussianExperiment[CatalogModel], observed: jax.Array
+    experiment: DenseGaussianExperiment[CatalogBackground], observed: jax.Array
 ) -> None:
     def model(obs: jax.Array | None = None) -> None:
         h0 = numpyro.sample("H0", dist.Uniform(60.0, 80.0))
@@ -413,7 +425,7 @@ def test_numpyro_observation_site_contributes_the_direct_score(
 
 
 def test_covariance_is_the_sum_of_its_components(
-    experiment: DenseGaussianExperiment[CatalogModel],
+    experiment: DenseGaussianExperiment[CatalogBackground],
 ) -> None:
     prediction = experiment.background(OFF_FIDUCIAL)
     components = experiment.covariance_components(prediction)
@@ -422,7 +434,7 @@ def test_covariance_is_the_sum_of_its_components(
 
 
 def test_covariance_count_term_is_the_template_over_the_expected_count(
-    experiment: DenseGaussianExperiment[CatalogModel],
+    experiment: DenseGaussianExperiment[CatalogBackground],
 ) -> None:
     r"""The count term is rank one along the mean, scaled by :math:`1/(\mathcal R T)`."""
     prediction = experiment.background(OFF_FIDUCIAL)
@@ -441,7 +453,7 @@ def test_covariance_count_term_is_the_template_over_the_expected_count(
 
 def test_pack_and_unpack_round_trip_with_nan_in_masked_bins(
     network: _Network,
-    model: CatalogModel,
+    model: CatalogBackground,
     pair_leaves: dict[str, Any],
     observed: jax.Array,
 ) -> None:
@@ -458,7 +470,7 @@ def test_pack_and_unpack_round_trip_with_nan_in_masked_bins(
 
 
 def test_pack_ignores_the_data_at_masked_entries(
-    experiment: DenseGaussianExperiment[CatalogModel],
+    experiment: DenseGaussianExperiment[CatalogBackground],
     pair_leaves: dict[str, Any],
 ) -> None:
     data = np.ones((NUM_PAIRS, NUM_BINS))
@@ -476,10 +488,7 @@ def test_experiment_of_a_model_on_another_grid_raises(
     orfs: dict[StokesPair, jax.Array],
 ) -> None:
     other = build_reference_spectrum(
-        catalog,
-        merger_rate=mock_merger_rate,
-        frequencies=np.asarray(catalog.frequencies)[: NUM_BINS + 1],
-        reweight_masses=False,
+        catalog, frequencies=np.asarray(catalog.frequencies)[: NUM_BINS + 1]
     )
     experiment = DenseGaussianExperiment._from_network(other, network, orfs)
 
@@ -488,7 +497,7 @@ def test_experiment_of_a_model_on_another_grid_raises(
 
 
 def test_dense_experiment_of_a_mean_only_model_raises(
-    network: _Network, orfs: dict[StokesPair, jax.Array], model: CatalogModel
+    network: _Network, orfs: dict[StokesPair, jax.Array], model: CatalogBackground
 ) -> None:
     def mean_only(
         params: Mapping[str, ArrayLike], *, second_moment: bool = False
@@ -513,7 +522,7 @@ def triangle() -> Network:
 
 @pytest.fixture(scope="module")
 def triangle_data(
-    model: CatalogModel, frequencies: np.ndarray, triangle: Network
+    model: CatalogBackground, frequencies: np.ndarray, triangle: Network
 ) -> dict[tuple[str, str], np.ndarray]:
     """One realization per sorted pair, a little above the fiducial spectrum."""
     spectrum = np.asarray(model.spectral_density(FIDUCIALS))
@@ -525,10 +534,11 @@ def triangle_data(
 
 
 def _triangle_experiment(
-    model: CatalogModel,
+    model: CatalogBackground,
     detectors: Network,
     kind: type[
-        DiagonalGaussianExperiment[CatalogModel] | DenseGaussianExperiment[CatalogModel]
+        DiagonalGaussianExperiment[CatalogBackground]
+        | DenseGaussianExperiment[CatalogBackground]
     ] = DiagonalGaussianExperiment,
     **settings: Any,
 ) -> Any:
@@ -536,7 +546,7 @@ def _triangle_experiment(
 
 
 def test_constructor_does_not_depend_on_the_detector_order(
-    model: CatalogModel,
+    model: CatalogBackground,
     triangle: Network,
     triangle_data: dict[tuple[str, str], np.ndarray],
 ) -> None:
@@ -559,7 +569,7 @@ def test_constructor_does_not_depend_on_the_detector_order(
     ids=["missing", "extra", "unsorted"],
 )
 def test_pack_with_mismatched_pair_keys_raises(
-    model: CatalogModel,
+    model: CatalogBackground,
     triangle: Network,
     triangle_data: dict[tuple[str, str], np.ndarray],
     rekey: Callable[[dict[Any, Any]], dict[Any, Any]],
@@ -569,7 +579,7 @@ def test_pack_with_mismatched_pair_keys_raises(
 
 
 def test_constructor_mask_drops_the_masked_bins(
-    model: CatalogModel,
+    model: CatalogBackground,
     frequencies: np.ndarray,
     triangle: Network,
     triangle_data: dict[tuple[str, str], np.ndarray],
@@ -582,7 +592,7 @@ def test_constructor_mask_drops_the_masked_bins(
 
 
 def test_constructor_with_shot_noise_gives_a_finite_log_prob(
-    model: CatalogModel,
+    model: CatalogBackground,
     triangle: Network,
     triangle_data: dict[tuple[str, str], np.ndarray],
 ) -> None:
@@ -597,7 +607,7 @@ def test_constructor_with_shot_noise_gives_a_finite_log_prob(
 
 @pytest.mark.parametrize("masked", [False, True], ids=["unmasked", "masked"])
 def test_constructor_with_passed_orfs_matches_the_sky_draws(
-    model: CatalogModel,
+    model: CatalogBackground,
     frequencies: np.ndarray,
     triangle: Network,
     triangle_data: dict[tuple[str, str], np.ndarray],
@@ -626,7 +636,7 @@ def test_constructor_with_passed_orfs_matches_the_sky_draws(
 
 @pytest.mark.parametrize("setting", [{"num_draws": 8}, {"key": jax.random.key(1)}])
 def test_constructor_with_passed_orfs_and_sky_draw_settings_raises(
-    model: CatalogModel,
+    model: CatalogBackground,
     frequencies: np.ndarray,
     triangle: Network,
     setting: dict[str, Any],
@@ -642,7 +652,7 @@ def test_constructor_with_passed_orfs_and_sky_draw_settings_raises(
 
 
 def test_constructor_with_orfs_of_another_grid_raises(
-    model: CatalogModel, frequencies: np.ndarray, triangle: Network
+    model: CatalogBackground, frequencies: np.ndarray, triangle: Network
 ) -> None:
     orfs = generalized_overlap_reduction_function(
         jax.random.key(0), 8, frequencies[:-1], triangle
@@ -655,7 +665,7 @@ def test_constructor_with_orfs_of_another_grid_raises(
 
 
 def test_constructor_mask_and_pairs_describe_the_packed_axis(
-    model: CatalogModel,
+    model: CatalogBackground,
     frequencies: np.ndarray,
     triangle: Network,
     triangle_data: dict[tuple[str, str], np.ndarray],
@@ -674,7 +684,7 @@ def test_constructor_mask_and_pairs_describe_the_packed_axis(
 
 
 def test_constructor_covariance_is_the_sum_of_its_components(
-    model: CatalogModel, triangle: Network
+    model: CatalogBackground, triangle: Network
 ) -> None:
     experiment = _triangle_experiment(
         model, triangle, DenseGaussianExperiment, num_draws=256
@@ -688,7 +698,7 @@ def test_constructor_covariance_is_the_sum_of_its_components(
 
 
 def test_dense_constructor_missing_weighted_orf_raises(
-    model: CatalogModel, frequencies: np.ndarray, triangle: Network
+    model: CatalogBackground, frequencies: np.ndarray, triangle: Network
 ) -> None:
     orfs = generalized_overlap_reduction_function(
         jax.random.key(0), 8, frequencies, triangle, components=("II", "QQ", "UU")
@@ -701,7 +711,7 @@ def test_dense_constructor_missing_weighted_orf_raises(
 
 
 def test_dense_constructor_drops_unweighted_orfs(
-    model: CatalogModel, frequencies: np.ndarray, triangle: Network
+    model: CatalogBackground, frequencies: np.ndarray, triangle: Network
 ) -> None:
     orfs = generalized_overlap_reduction_function(
         jax.random.key(0),
@@ -824,13 +834,13 @@ GRIDS = {"H0": jnp.array([60.0, 67.66, 75.0]), "Omega_m": jnp.array([0.28, 0.32]
 
 
 def _delegate(
-    model: CatalogModel, params: Mapping[str, ArrayLike], *, second_moment: bool
+    model: CatalogBackground, params: Mapping[str, ArrayLike], *, second_moment: bool
 ) -> BackgroundPrediction:
     return model(params, second_moment=second_moment)
 
 
 def test_grid_log_likelihood_matches_the_pointwise_score(
-    experiment: DenseGaussianExperiment[CatalogModel], observed: jax.Array
+    experiment: DenseGaussianExperiment[CatalogBackground], observed: jax.Array
 ) -> None:
     fixed = {name: value for name, value in FIDUCIALS.items() if name not in GRIDS}
     grid = grid_log_likelihood(experiment, observed, GRIDS, fixed=fixed)
@@ -849,7 +859,7 @@ def test_grid_log_likelihood_matches_the_pointwise_score(
 
 
 def test_grid_log_likelihood_of_a_diagonal_experiment_matches_the_pointwise_score(
-    diagonal_experiment: DiagonalGaussianExperiment[CatalogModel],
+    diagonal_experiment: DiagonalGaussianExperiment[CatalogBackground],
     observed: jax.Array,
 ) -> None:
     grids = {"H0": GRIDS["H0"]}
@@ -864,7 +874,7 @@ def test_grid_log_likelihood_of_a_diagonal_experiment_matches_the_pointwise_scor
 
 
 def test_grid_log_likelihood_of_a_partial_model_matches_the_model(
-    experiment: DenseGaussianExperiment[CatalogModel],
+    experiment: DenseGaussianExperiment[CatalogBackground],
     network: _Network,
     observed: jax.Array,
 ) -> None:
@@ -882,7 +892,7 @@ def test_grid_log_likelihood_of_a_partial_model_matches_the_model(
 
 
 def test_grid_log_likelihood_follows_the_order_of_the_grids(
-    experiment: DenseGaussianExperiment[CatalogModel], observed: jax.Array
+    experiment: DenseGaussianExperiment[CatalogBackground], observed: jax.Array
 ) -> None:
     fixed = {name: value for name, value in FIDUCIALS.items() if name not in GRIDS}
     swapped = dict(reversed(GRIDS.items()))
@@ -896,7 +906,7 @@ def test_grid_log_likelihood_follows_the_order_of_the_grids(
 
 @pytest.mark.parametrize("chunk_size", [1, 4, 6, 100])
 def test_grid_log_likelihood_does_not_depend_on_the_chunk_size(
-    experiment: DenseGaussianExperiment[CatalogModel],
+    experiment: DenseGaussianExperiment[CatalogBackground],
     observed: jax.Array,
     chunk_size: int,
 ) -> None:
@@ -912,7 +922,7 @@ def test_grid_log_likelihood_does_not_depend_on_the_chunk_size(
 
 
 def test_grid_log_likelihood_keeps_the_batch_axes_of_the_observations(
-    experiment: DenseGaussianExperiment[CatalogModel], observed: jax.Array
+    experiment: DenseGaussianExperiment[CatalogBackground], observed: jax.Array
 ) -> None:
     fixed = {name: value for name, value in FIDUCIALS.items() if name not in GRIDS}
     batch = jnp.stack([observed, 2.0 * observed])
@@ -927,7 +937,7 @@ def test_grid_log_likelihood_keeps_the_batch_axes_of_the_observations(
 
 
 def test_grid_log_likelihood_of_a_single_observation_has_only_grid_axes(
-    experiment: DenseGaussianExperiment[CatalogModel], observed: jax.Array
+    experiment: DenseGaussianExperiment[CatalogBackground], observed: jax.Array
 ) -> None:
     fixed = {name: value for name, value in FIDUCIALS.items() if name not in GRIDS}
 
@@ -937,7 +947,7 @@ def test_grid_log_likelihood_of_a_single_observation_has_only_grid_axes(
 
 
 def test_grid_log_likelihood_compiles_once_for_data_of_the_same_shape(
-    experiment: DenseGaussianExperiment[CatalogModel],
+    experiment: DenseGaussianExperiment[CatalogBackground],
     observed: jax.Array,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -980,7 +990,7 @@ def test_grid_log_prior_outside_the_support_is_negative_infinite() -> None:
 # The amplitude statistic
 # --------------------------------------------------------------------------- #
 def test_amplitude_weights_have_unit_response_to_the_template(
-    experiment: DenseGaussianExperiment[CatalogModel],
+    experiment: DenseGaussianExperiment[CatalogBackground],
 ) -> None:
     weights = background_amplitude_weights(experiment, OFF_FIDUCIAL)
 
@@ -990,7 +1000,7 @@ def test_amplitude_weights_have_unit_response_to_the_template(
 
 
 def test_amplitude_of_a_rescaled_template_is_the_scale(
-    experiment: DenseGaussianExperiment[CatalogModel],
+    experiment: DenseGaussianExperiment[CatalogBackground],
 ) -> None:
     weights = background_amplitude_weights(experiment, OFF_FIDUCIAL)
     observed = jnp.array([0.5, 1.3])[:, None] * experiment(OFF_FIDUCIAL).mean
@@ -999,7 +1009,8 @@ def test_amplitude_of_a_rescaled_template_is_the_scale(
 
 
 def test_amplitude_variance_without_shot_noise_is_the_inverse_squared_snr(
-    diagonal_experiment: DiagonalGaussianExperiment[CatalogModel], network: _Network
+    diagonal_experiment: DiagonalGaussianExperiment[CatalogBackground],
+    network: _Network,
 ) -> None:
     mean = diagonal_experiment(OFF_FIDUCIAL).mean
     squared_snr = jnp.sum((mean / network.scale) ** 2)
@@ -1011,7 +1022,7 @@ def test_amplitude_variance_without_shot_noise_is_the_inverse_squared_snr(
 
 
 def test_amplitude_variance_is_the_inverse_fisher_information(
-    experiment: DenseGaussianExperiment[CatalogModel],
+    experiment: DenseGaussianExperiment[CatalogBackground],
 ) -> None:
     law = experiment(OFF_FIDUCIAL)
     weights = background_amplitude_weights(experiment, OFF_FIDUCIAL)
@@ -1023,7 +1034,7 @@ def test_amplitude_variance_is_the_inverse_fisher_information(
 
 
 def test_amplitude_variance_of_the_components_sums_to_the_total(
-    experiment: DenseGaussianExperiment[CatalogModel],
+    experiment: DenseGaussianExperiment[CatalogBackground],
 ) -> None:
     weights = background_amplitude_weights(experiment, OFF_FIDUCIAL)
     components = experiment.covariance_components(experiment.background(OFF_FIDUCIAL))
@@ -1044,8 +1055,8 @@ def test_amplitude_variance_of_the_components_sums_to_the_total(
 
 
 def test_amplitude_weights_are_the_direct_small_matrix_solution(
-    experiment: DenseGaussianExperiment[CatalogModel],
-    diagonal_experiment: DiagonalGaussianExperiment[CatalogModel],
+    experiment: DenseGaussianExperiment[CatalogBackground],
+    diagonal_experiment: DiagonalGaussianExperiment[CatalogBackground],
 ) -> None:
     for exp in (experiment, diagonal_experiment):
         law = exp(OFF_FIDUCIAL)

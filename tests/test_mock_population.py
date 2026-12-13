@@ -5,6 +5,10 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 import numpy as np
+from analytic_reference import (
+    analytic_spectral_density_from_mass_moments,
+    uniform_prior_mass_moments,
+)
 from astrogwb_mock_population import (
     F_MAX,
     F_MIN,
@@ -20,10 +24,6 @@ from astrogwb_mock_population import (
 from reference_population import reference_merger_rate_distance_and_logprob
 from tolerances import assert_close
 
-from astrogwb.background.analytic import (
-    analytic_spectral_density_from_mass_moments,
-    uniform_prior_mass_moments,
-)
 from astrogwb.constants import ISCO_ALPHA
 from astrogwb.rates import madau_dickinson_rate
 

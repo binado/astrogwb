@@ -1,8 +1,8 @@
 r"""The spectral density and intensity second moment of a reference catalog.
 
-A :class:`CatalogModel` binds a
-:class:`~astrogwb.background.importance.catalog.ReferenceCatalog` to a target population
-on the observed grid. It implements
+A :class:`CatalogBackground` binds a
+:class:`~astrogwb.background.importance.catalog.ReferenceCatalog` to an
+:class:`~astrogwb.rates.EventRate` on the observed grid. It implements
 :class:`~astrogwb.background.BackgroundModel`: at every parameter
 point it predicts the spectral density :math:`S_h(f_k) = 2\mathcal R\langle
 I(f_k)\rangle` of :mod:`astrogwb.background.importance.spectrum`, and the raw intensity
@@ -14,8 +14,8 @@ second moment of the connected covariance,
         \left[W_z G W_z^T\right]_{kl}, \qquad
     G = \frac{1}{N} \sum_i w_i\, \mathbf P_i \mathbf P_i^T,
 
-with :math:`\kappa_z` the spectrum's kernel times
-:math:`(d^{\mathrm{ref}}/d_{GW})^2` at node :math:`z`, :math:`s_z^4` the
+with :math:`\kappa_z` the quadrature weight times the event rate at node
+:math:`z` times :math:`(d^{\mathrm{ref}}/d_{GW})^4`, :math:`s_z^4` the
 node's intensity rescaling, :math:`W_z` its linear interpolation in
 :math:`\ln f` from the reference grid, and :math:`G` the importance-weighted
 Gram matrix of the face-on catalog intensity. The factor :math:`c_\iota`
@@ -25,27 +25,36 @@ polarization scatter is the network's connected overlap
 (the quadrupole's combination of
 :func:`~astrogwb.detector.generalized_overlap_reduction_function`).
 
+The target is fixed at construction. The importance weights
+:math:`w_i = p(\theta_i) / q(\theta_i)` are ordinary, not self-normalized, and
+computed once, so the weighted mean intensity and relative effective sample
+size are cached as well. Without a target the weights are one: no density is
+evaluated and no weight array is built. The proposal must cover the target
+wherever it contributes.
+:class:`ReweightedCatalogBackground` instead scores the catalog at every
+parameter point with the same moment kernels.
+
 The redshift nodes and the reference redshift are fixed, so the query
 frequencies, and with them :math:`W_z`, do not depend on the parameters. Each
 row of :math:`W_z` has at most two nonzero weights, held as indices and
-weights, ``(Z, F)`` and ``(Z, F, 2)``. When the target matches the proposal,
-the weights :math:`w_i` are one and the node moments :math:`s_z^8 W_z G W_z^T`,
-``(Z, F, F)``, are formed once; otherwise :math:`G` is weighted per point and
-each node gathers four ``(F, F)`` slices of it.
+weights, ``(Z, F)`` and ``(Z, F, 2)``. The node moments :math:`s_z^8 W_z G
+W_z^T`, ``(Z, F, F)``, cost :math:`O(F_{\rm ref}^2 N)` and are formed only by
+:meth:`CatalogBackground.prepare` with ``second_moment=True``.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
-from typing import Self
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
 
 import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
 
 from astrogwb.background.model import BackgroundPrediction
-from astrogwb.cosmology import luminosity_distance
+from astrogwb.cosmology import gw_distance_ratio
+from astrogwb.populations import Population
+from astrogwb.rates import EventRate, GaussLegendre
 from astrogwb.utils import years_to_seconds
 
 from .catalog import ReferenceCatalog
@@ -53,16 +62,12 @@ from .diagnostics import relative_ess
 from .spectrum import (
     INCLINATION_MEAN,
     INCLINATION_RAW_SECOND_MOMENT,
-    IntrinsicLogProb,
-    MergerRate,
     _node_intensity,
-    _rescaling_arrays,
-    _shared_terms,
-    _SharedTerms,
-    _weighted_mean_intensity,
+    _query_log_frequencies,
+    _redshift_nodes,
 )
 
-__all__ = ["CatalogModel"]
+__all__ = ["CatalogBackground", "ReweightedCatalogBackground"]
 
 
 def _interpolation_weights(
@@ -114,149 +119,292 @@ def _node_moments(
 
 
 @dataclass(frozen=True)
-class CatalogModel:
-    r"""The spectral density and intensity second moment of a rescaled reference catalog.
+class _CatalogMoments:
+    r"""A catalog background reduced to its moments.
 
-    A :class:`~astrogwb.background.BackgroundModel`. Every array is a
-    data field, so one compilation serves every catalog of the same shape and
-    callables. The callables are static. Build with :meth:`from_catalog`;
-    every method is traceable.
+    Carries the cached moments, the interpolation data and the rate and
+    geometry inputs, and no per-source array. A
+    :class:`~astrogwb.background.BackgroundModel`. ``node_moments`` is ``None``
+    until a second moment is prepared, and a request for one then fails rather
+    than building it inside a transformation.
     """
 
-    _intensity: jax.Array
-    _mean_intensity: jax.Array | None
-    _node_moments: jax.Array | None
-    _interpolation_index: jax.Array
-    _interpolation_weight: jax.Array
-    _intrinsic: Mapping[str, jax.Array]
-    _proposal_log_prob: jax.Array
-    _log_reference_frequencies: jax.Array
-    _query_log_frequencies: jax.Array
-    _frequencies: jax.Array
-    _amplitude: jax.Array
-    _redshift: jax.Array
-    _redshift_weights: jax.Array
-    _reference_distance: jax.Array
-    merger_rate: MergerRate
-    log_prob: IntrinsicLogProb | None
+    mean_intensity: jax.Array
+    node_moments: jax.Array | None
+    relative_ess: jax.Array
+    interpolation_index: jax.Array
+    interpolation_weight: jax.Array
+    log_reference_frequencies: jax.Array
+    query_log_frequencies: jax.Array
+    frequencies: jax.Array
+    amplitude: jax.Array
+    redshift: jax.Array
+    redshift_weights: jax.Array
+    reference_distance: jax.Array
+    rate: EventRate
 
-    @classmethod
-    def from_catalog(
-        cls,
-        catalog: ReferenceCatalog,
-        *,
-        frequencies: ArrayLike,
-        num_redshift_nodes: int,
-        merger_rate: MergerRate,
-        minimum_redshift: float,
-        maximum_redshift: float,
-        log_prob: IntrinsicLogProb | None = None,
-        target_matches_proposal: bool = False,
-    ) -> Self:
-        """Bind a reference catalog to a target on the observed ``frequencies``.
+    def _terms(self, params: Mapping[str, ArrayLike]) -> tuple[jax.Array, jax.Array]:
+        r"""Quadrature-weighted event rate and :math:`(d^{\mathrm{ref}}/d_{GW})^2`, ``(Z,)``."""
+        event_rate = self.redshift_weights * self.rate.differential_rate(
+            self.redshift, params
+        )
+        gw_distance = gw_distance_ratio(self.redshift, params) * self.rate.cosmology(
+            params
+        ).luminosity_distance(self.redshift)
+        return event_rate, (self.reference_distance / gw_distance) ** 2
 
-        Redshift is integrated over the specified window. Call outside JAX
-        transformations. Pass hashable, JAX-traceable callables and supply
-        catalog-sized arrays through the reference catalog.
+    def spectral_density(self, params: Mapping[str, ArrayLike]) -> jax.Array:
+        r"""The spectral density :math:`S_h` at ``params``, ``(F,)``.
 
         Parameters
         ----------
-        catalog
-            Reference intensities, intrinsic draws, proposal density and geometry.
-        frequencies
-            Observed frequency grid in Hz, ``(F,)``.
-        num_redshift_nodes
-            Number of redshift quadrature nodes.
-        merger_rate
-            Source-frame merger rate density in Gpc^-3 yr^-1, evaluated as
-            ``merger_rate(redshift, params)``.
-        log_prob
-            Target joint intrinsic log density, evaluated as
-            ``log_prob(intrinsic, params)`` with shape ``(N,)``. Use negative
-            infinity outside target support. The absolute weights are
-            ``exp(log_prob - proposal_log_prob)``; the proposal must cover the
-            target's support.
-        minimum_redshift, maximum_redshift
-            Increasing integration bounds with the lower bound at or above
-            the reference redshift.
-        target_matches_proposal
-            Set to true in place of ``log_prob`` when both intrinsic densities
-            are identical throughout the calculation. Caches the unit-weight moments.
+        params
+            Model parameter values.
         """
-        if target_matches_proposal != (log_prob is None):
-            raise TypeError("pass either log_prob or target_matches_proposal=True")
-        if log_prob is not None and catalog.proposal_log_prob is None:
+        return self._spectral_density(*self._terms(params))
+
+    def _spectral_density(self, event_rate: jax.Array, ratio: jax.Array) -> jax.Array:
+        node_intensity = _node_intensity(
+            self.mean_intensity,
+            self.log_reference_frequencies,
+            self.query_log_frequencies,
+            self.amplitude,
+        )
+        return INCLINATION_MEAN * (node_intensity @ (event_rate * ratio))
+
+    def __call__(
+        self, params: Mapping[str, ArrayLike], *, second_moment: bool = False
+    ) -> BackgroundPrediction:
+        """The spectral density, the intensity second moment and the diagnostics at ``params``.
+
+        The total merger rate is in observer-frame mergers per second. The only
+        diagnostic is ``importance_relative_ess``, ``()``.
+
+        Parameters
+        ----------
+        params
+            Model parameter values.
+        second_moment
+            Whether to predict the intensity second moment; static.
+
+        Raises
+        ------
+        ValueError
+            If ``second_moment`` is requested and was not prepared.
+        """
+        event_rate, ratio = self._terms(params)
+        moment = None
+        if second_moment:
+            if self.node_moments is None:
+                raise ValueError(
+                    "the second moment was not prepared; call "
+                    "prepare(second_moment=True) outside transformations"
+                )
+            moment = INCLINATION_RAW_SECOND_MOMENT * jnp.einsum(
+                "z,zkl->kl", event_rate * ratio**2, self.node_moments
+            )
+        return BackgroundPrediction(
+            self._spectral_density(event_rate, ratio),
+            moment,
+            jnp.sum(event_rate),
+            {"importance_relative_ess": self.relative_ess},
+        )
+
+
+jax.tree_util.register_dataclass(
+    _CatalogMoments,
+    data_fields=[
+        "mean_intensity",
+        "node_moments",
+        "relative_ess",
+        "interpolation_index",
+        "interpolation_weight",
+        "log_reference_frequencies",
+        "query_log_frequencies",
+        "frequencies",
+        "amplitude",
+        "redshift",
+        "redshift_weights",
+        "reference_distance",
+    ],
+    meta_fields=["rate"],
+)
+
+
+def _static_moments(
+    catalog: ReferenceCatalog,
+    rate: EventRate,
+    frequencies: ArrayLike,
+    redshift: GaussLegendre,
+    mean_intensity: jax.Array,
+    relative_ess: jax.Array,
+) -> _CatalogMoments:
+    """The parameter-independent state of a catalog background, without a second moment."""
+    nodes, quadrature_weights = _redshift_nodes(redshift, catalog.reference_redshift)
+    query = _query_log_frequencies(frequencies, nodes, catalog.reference_redshift)
+    log_reference = jnp.log(jnp.asarray(catalog.frequencies))
+    index, weight = jax.vmap(_interpolation_weights, in_axes=(1, None))(
+        query, log_reference
+    )
+    scale = (1.0 + nodes) / (1.0 + catalog.reference_redshift)
+    return _CatalogMoments(
+        mean_intensity=mean_intensity,
+        node_moments=None,
+        relative_ess=relative_ess,
+        interpolation_index=index,
+        interpolation_weight=weight,
+        log_reference_frequencies=log_reference,
+        query_log_frequencies=jnp.asarray(query),
+        frequencies=jnp.asarray(frequencies, dtype=jnp.float64),
+        amplitude=jnp.asarray(scale**4),
+        redshift=jnp.asarray(nodes),
+        redshift_weights=jnp.asarray(quadrature_weights),
+        reference_distance=jnp.asarray(catalog.reference_distance, dtype=jnp.float64),
+        rate=rate,
+    )
+
+
+def _weighted_gram(intensity: jax.Array, weights: jax.Array | None) -> jax.Array:
+    r""":math:`I\,\mathrm{diag}(w)\,I^T / N` by column scaling, ``(F_ref, F_ref)``."""
+    scaled = intensity if weights is None else intensity * weights
+    return scaled @ intensity.T / intensity.shape[1]
+
+
+class CatalogBackground:
+    r"""The background of a reference catalog and a fixed target population.
+
+    A :class:`~astrogwb.background.BackgroundModel` whose parameters are those
+    of the :class:`~astrogwb.rates.EventRate`: cosmology, propagation and
+    merger rate. The intrinsic target is fixed. The first moments are formed
+    at construction. A call with ``second_moment=True`` forms the second
+    moment on demand; :meth:`prepare` caches it once. Per-source operations,
+    such as :meth:`projected_cumulants`, stay on this catalog-backed object,
+    while :meth:`prepare` returns a moment-only background.
+
+    The proposal that drew the catalog must cover the target wherever it
+    contributes: this is documented, not checked.
+
+    Parameters
+    ----------
+    catalog
+        Reference intensities, intrinsic draws, proposal density and geometry.
+    rate
+        Observer-frame event rate.
+    frequencies
+        Observed frequency grid in Hz, ``(F,)``.
+    redshift
+        Quadrature rule and interval of the redshift integral. The lower edge
+        must be at or above the catalog's reference redshift.
+    target
+        Intrinsic population whose density weights the catalog by
+        :math:`\exp(\log p - \log q)`. ``None`` means the target is the
+        generating distribution: the weights are one and the density is not
+        evaluated.
+
+    Raises
+    ------
+    ValueError
+        If the redshift interval is invalid, or a target is given for a
+        catalog built with ``store_log_prob=False``.
+    """
+
+    _intensity: jax.Array
+    _weights: jax.Array | None
+    _moments: _CatalogMoments
+
+    def __init__(
+        self,
+        catalog: ReferenceCatalog,
+        *,
+        rate: EventRate,
+        frequencies: ArrayLike,
+        redshift: GaussLegendre,
+        target: Population | None = None,
+    ) -> None:
+        if target is not None and catalog.proposal_log_prob is None:
             raise ValueError(
                 "reweighting needs the proposal density; the catalog was built "
                 "with store_log_prob=False"
             )
-        arrays = _rescaling_arrays(
-            catalog,
-            frequencies,
-            num_redshift_nodes,
-            minimum_redshift,
-            maximum_redshift,
-        )
         intensity = jnp.asarray(catalog.intensity, dtype=jnp.float64)
-        index, weight = jax.vmap(_interpolation_weights, in_axes=(1, None))(
-            arrays["_query_log_frequencies"], arrays["_log_reference_frequencies"]
+        num_samples = intensity.shape[1]
+        if target is None:
+            weights = None
+            mean_intensity = jnp.mean(intensity, axis=1)
+            effective = jnp.asarray(1.0)
+        else:
+            log_weights = target.log_prob(catalog.intrinsic) - jnp.asarray(
+                catalog.proposal_log_prob, dtype=jnp.float64
+            )
+            weights = jnp.exp(log_weights)
+            mean_intensity = intensity @ weights / num_samples
+            effective = relative_ess(log_weights)
+        moments = _static_moments(
+            catalog, rate, frequencies, redshift, mean_intensity, effective
         )
-        constant = log_prob is None
-        return cls(
-            _intensity=intensity,
-            _mean_intensity=jnp.mean(intensity, axis=1) if constant else None,
-            _node_moments=(
-                _node_moments(
-                    index,
-                    weight,
-                    intensity @ intensity.T / intensity.shape[1],
-                    arrays["_amplitude"],
-                )
-                if constant
-                else None
-            ),
-            _interpolation_index=index,
-            _interpolation_weight=weight,
-            merger_rate=merger_rate,
-            log_prob=log_prob,
-            **arrays,
-        )
+        object.__setattr__(self, "_intensity", intensity)
+        object.__setattr__(self, "_weights", weights)
+        object.__setattr__(self, "_moments", moments)
 
-    def _shared(self, params: Mapping[str, ArrayLike]) -> _SharedTerms:
-        return _shared_terms(
-            params,
-            merger_rate=self.merger_rate,
-            log_prob=self.log_prob,
-            intrinsic=self._intrinsic,
-            proposal_log_prob=self._proposal_log_prob,
-            redshift=self._redshift,
-            redshift_weights=self._redshift_weights,
-            reference_distance=self._reference_distance,
-        )
+    @property
+    def frequencies(self) -> jax.Array:
+        """The observed frequency grid in Hz, ``(F,)``."""
+        return self._moments.frequencies
 
-    def _variance_kernel(self, shared: _SharedTerms) -> jax.Array:
-        r""":math:`\kappa_z`: the kernel times :math:`(d^{\mathrm{ref}}/d_{GW})^2`, ``(Z,)``.
+    def prepare(self, *, second_moment: bool) -> _CatalogMoments:
+        r"""Reduce to a moment-only background, optionally with the second moment.
 
-        A second moment of the intensity carries the distance rescaling twice.
+        The result holds no per-source array. Forming the second moment costs
+        :math:`O(F_{\rm ref}^2 N)`, and is skipped when ``second_moment`` is
+        false. Call outside transformations.
+
+        Parameters
+        ----------
+        second_moment
+            Whether the result can predict the intensity second moment.
         """
-        return shared.kernel * self._squared_distance_ratio(shared)
-
-    def _squared_distance_ratio(self, shared: _SharedTerms) -> jax.Array:
-        r""":math:`(d^{\mathrm{ref}}/d_{GW})^2` at each redshift node, ``(Z,)``."""
-        gw_distance = shared.distance_ratio * luminosity_distance(
-            self._redshift, shared.hubble_constant, shared.omega_m
+        if not second_moment or self._moments.node_moments is not None:
+            return self._moments
+        gram = _weighted_gram(self._intensity, self._weights)
+        moments = self._moments
+        return replace(
+            moments,
+            node_moments=_node_moments(
+                moments.interpolation_index,
+                moments.interpolation_weight,
+                gram,
+                moments.amplitude,
+            ),
         )
-        return (self._reference_distance / gw_distance) ** 2
 
-    def _pullback(self, projector: jax.Array) -> jax.Array:
-        r""":math:`W_z^T \mathbf v` at every node, ``(Z, F_ref)``, for ``projector`` ``(F,)``."""
+    def __call__(
+        self, params: Mapping[str, ArrayLike], *, second_moment: bool = False
+    ) -> BackgroundPrediction:
+        r"""The spectral density, the intensity second moment and the diagnostics at ``params``.
 
-        def node(index: jax.Array, weight: jax.Array) -> jax.Array:
-            reference = jnp.zeros(self._log_reference_frequencies.shape[0])
-            reference = reference.at[index].add(weight[:, 0] * projector)
-            return reference.at[index + 1].add(weight[:, 1] * projector)
+        Without a cached second moment, a request for one forms it inside the
+        call, which costs :math:`O(F_{\rm ref}^2 N)` every time.
 
-        return jax.vmap(node)(self._interpolation_index, self._interpolation_weight)
+        Parameters
+        ----------
+        params
+            Model parameter values.
+        second_moment
+            Whether to predict the intensity second moment; static.
+        """
+        return self.prepare(second_moment=second_moment)(
+            params, second_moment=second_moment
+        )
+
+    def spectral_density(self, params: Mapping[str, ArrayLike]) -> jax.Array:
+        r"""The spectral density :math:`S_h` at ``params``, ``(F,)``.
+
+        Parameters
+        ----------
+        params
+            Model parameter values.
+        """
+        return self._moments.spectral_density(params)
 
     def projected_cumulants(
         self,
@@ -305,49 +453,182 @@ class CatalogModel:
         jax.Array
             :math:`\kappa_n` for each of ``orders``, ``(len(orders),)``.
         """
+        moments = self._moments
         seconds = years_to_seconds(jnp.asarray(observation_time))
-        shared = self._shared(params)
-        ratio = self._squared_distance_ratio(shared)
-        weights = jnp.exp(shared.log_weights) / shared.log_weights.shape[0]
-        counts = (seconds * shared.kernel / ratio)[:, None] * weights
-        scale = (INCLINATION_MEAN * ratio * self._amplitude / seconds)[:, None]
+        event_rate, ratio = moments._terms(params)
+        num_samples = self._intensity.shape[1]
+        weights = (
+            jnp.full(num_samples, 1.0 / num_samples)
+            if self._weights is None
+            else self._weights / num_samples
+        )
+        counts = (seconds * event_rate)[:, None] * weights
+        scale = (INCLINATION_MEAN * ratio * moments.amplitude / seconds)[:, None]
+
+        def pullback(projector: jax.Array) -> jax.Array:
+            def node(index: jax.Array, weight: jax.Array) -> jax.Array:
+                reference = jnp.zeros(moments.log_reference_frequencies.shape[0])
+                reference = reference.at[index].add(weight[:, 0] * projector)
+                return reference.at[index + 1].add(weight[:, 1] * projector)
+
+            return jax.vmap(node)(
+                moments.interpolation_index, moments.interpolation_weight
+            )
 
         def per_draw(projector: jax.Array) -> jax.Array:
-            contributions = scale * (self._pullback(projector) @ self._intensity)
+            contributions = scale * (pullback(projector) @ self._intensity)
             return jnp.stack(
                 [jnp.sum(counts * contributions**order) for order in orders]
             )
 
         return jnp.mean(jax.lax.map(per_draw, jnp.asarray(projectors)), axis=0)
 
-    def _spectral_density(self, shared: _SharedTerms) -> jax.Array:
-        mean_intensity = self._mean_intensity
-        if mean_intensity is None:
-            mean_intensity = _weighted_mean_intensity(
-                self._intensity, shared.log_weights
-            )
-        node_intensity = _node_intensity(
-            mean_intensity,
-            self._log_reference_frequencies,
-            self._query_log_frequencies,
-            self._amplitude,
-        )
-        return INCLINATION_MEAN * (node_intensity @ shared.kernel)
 
-    def _intensity_second_moment(self, shared: _SharedTerms) -> jax.Array:
-        moments = self._node_moments
-        if moments is None:
-            weights = jnp.exp(shared.log_weights) / shared.log_weights.shape[0]
-            gram = (self._intensity * weights) @ self._intensity.T
-            moments = _node_moments(
-                self._interpolation_index,
-                self._interpolation_weight,
-                gram,
-                self._amplitude,
+def _flatten_background(
+    background: CatalogBackground,
+) -> tuple[tuple[jax.Array | None, jax.Array | None, _CatalogMoments], None]:
+    return (background._intensity, background._weights, background._moments), None
+
+
+def _unflatten_background(
+    _: None, children: tuple[jax.Array | None, jax.Array | None, _CatalogMoments]
+) -> CatalogBackground:
+    background = object.__new__(CatalogBackground)
+    for name, value in zip(("_intensity", "_weights", "_moments"), children):
+        object.__setattr__(background, name, value)
+    return background
+
+
+jax.tree_util.register_pytree_node(
+    CatalogBackground, _flatten_background, _unflatten_background
+)
+
+
+class ReweightedCatalogBackground:
+    r"""The background of a reference catalog reweighted at every parameter point.
+
+    A :class:`~astrogwb.background.BackgroundModel` whose parameters are those
+    of the :class:`~astrogwb.rates.EventRate` together with the
+    hyperparameters of ``population``. At each call the target is bound to the
+    parameters, the catalog's intrinsic draws are scored, and the weights
+    :math:`w_i = \exp(\log p - \log q)` form only the requested moments. Its
+    predictions equal those of :class:`CatalogBackground` with the fixed target
+    ``population(params)``, and share its moment kernels.
+
+    The proposal that drew the catalog must cover the target wherever it
+    contributes: this is documented, not checked. Population gradients are
+    reliable for a smooth target inside its support. Where a hard support
+    boundary moves, the set of contributing sources changes discontinuously.
+
+    The mean needs one density pass, :math:`O(F_{\rm ref} N)`. The dense
+    second moment costs :math:`O(F_{\rm ref}^2 N)` at every point, so prefer
+    :class:`CatalogBackground` when the intrinsic population is fixed. A
+    low-rank alternative is tracked in issue 517.
+
+    Parameters
+    ----------
+    catalog
+        Reference intensities, intrinsic draws, proposal density and geometry.
+    rate
+        Observer-frame event rate.
+    frequencies
+        Observed frequency grid in Hz, ``(F,)``.
+    redshift
+        Quadrature rule and interval of the redshift integral. The lower edge
+        must be at or above the catalog's reference redshift.
+    population
+        Factory of the target intrinsic population from the model parameters,
+        such as :func:`astrogwb.populations.coba.bns`. Static: each factory is
+        a distinct compilation.
+
+    Raises
+    ------
+    ValueError
+        If the redshift interval is invalid, or the catalog was built with
+        ``store_log_prob=False``.
+    """
+
+    _intensity: jax.Array
+    _intrinsic: Mapping[str, jax.Array]
+    _proposal_log_prob: jax.Array
+    _moments: _CatalogMoments
+    _population: Callable[[Mapping[str, ArrayLike]], Population]
+
+    def __init__(
+        self,
+        catalog: ReferenceCatalog,
+        *,
+        rate: EventRate,
+        frequencies: ArrayLike,
+        redshift: GaussLegendre,
+        population: Callable[[Mapping[str, ArrayLike]], Population],
+    ) -> None:
+        if catalog.proposal_log_prob is None:
+            raise ValueError(
+                "reweighting needs the proposal density; the catalog was built "
+                "with store_log_prob=False"
             )
-        return INCLINATION_RAW_SECOND_MOMENT * jnp.einsum(
-            "z,zkl->kl", self._variance_kernel(shared), moments
+        intensity = jnp.asarray(catalog.intensity, dtype=jnp.float64)
+        moments = _static_moments(
+            catalog,
+            rate,
+            frequencies,
+            redshift,
+            jnp.zeros(intensity.shape[0]),
+            jnp.asarray(1.0),
         )
+        object.__setattr__(self, "_intensity", intensity)
+        object.__setattr__(
+            self,
+            "_intrinsic",
+            {name: jnp.asarray(value) for name, value in catalog.intrinsic.items()},
+        )
+        object.__setattr__(
+            self,
+            "_proposal_log_prob",
+            jnp.asarray(catalog.proposal_log_prob, dtype=jnp.float64),
+        )
+        object.__setattr__(self, "_moments", moments)
+        object.__setattr__(self, "_population", population)
+
+    @property
+    def frequencies(self) -> jax.Array:
+        """The observed frequency grid in Hz, ``(F,)``."""
+        return self._moments.frequencies
+
+    def __call__(
+        self, params: Mapping[str, ArrayLike], *, second_moment: bool = False
+    ) -> BackgroundPrediction:
+        r"""The spectral density, the intensity second moment and the diagnostics at ``params``.
+
+        Parameters
+        ----------
+        params
+            Model parameter values, including the population hyperparameters.
+        second_moment
+            Whether to predict the intensity second moment, at cost
+            :math:`O(F_{\rm ref}^2 N)`; static.
+        """
+        log_weights = (
+            self._population(params).log_prob(self._intrinsic) - self._proposal_log_prob
+        )
+        weights = jnp.exp(log_weights)
+        node_moments = None
+        if second_moment:
+            moments = self._moments
+            node_moments = _node_moments(
+                moments.interpolation_index,
+                moments.interpolation_weight,
+                _weighted_gram(self._intensity, weights),
+                moments.amplitude,
+            )
+        moments = replace(
+            self._moments,
+            mean_intensity=self._intensity @ weights / self._intensity.shape[1],
+            node_moments=node_moments,
+            relative_ess=relative_ess(log_weights),
+        )
+        return moments(params, second_moment=second_moment)
 
     def spectral_density(self, params: Mapping[str, ArrayLike]) -> jax.Array:
         r"""The spectral density :math:`S_h` at ``params``, ``(F,)``.
@@ -355,82 +636,37 @@ class CatalogModel:
         Parameters
         ----------
         params
-            Model parameter values.
+            Model parameter values, including the population hyperparameters.
         """
-        return self._spectral_density(self._shared(params))
-
-    def intensity_second_moment(self, params: Mapping[str, ArrayLike]) -> jax.Array:
-        r""":math:`4\mathcal R\langle I(f_k)\, I(f_l)\rangle` at ``params``, ``(F, F)``.
-
-        Per unit time: a realization over :math:`T` scatters by this over
-        :math:`T`. Symmetric to round-off.
-
-        Parameters
-        ----------
-        params
-            Model parameter values.
-        """
-        return self._intensity_second_moment(self._shared(params))
-
-    def log_weights(self, params: Mapping[str, ArrayLike]) -> jax.Array:
-        """Per-draw intrinsic log importance weights at ``params``, ``(N,)``.
-
-        Parameters
-        ----------
-        params
-            Model parameter values.
-        """
-        return self._shared(params).log_weights
-
-    @property
-    def frequencies(self) -> jax.Array:
-        """The observed frequency grid in Hz, ``(F,)``."""
-        return self._frequencies
-
-    def __call__(
-        self, params: Mapping[str, ArrayLike], *, second_moment: bool = False
-    ) -> BackgroundPrediction:
-        """The spectral density, the intensity second moment and the diagnostics at ``params``.
-
-        The total merger rate is in observer-frame mergers per second. The only
-        diagnostic is ``importance_relative_ess``, ``()``.
-
-        Parameters
-        ----------
-        params
-            Model parameter values.
-        second_moment
-            Whether to predict the intensity second moment; static.
-        """
-        shared = self._shared(params)
-        diagnostics = {
-            "importance_relative_ess": relative_ess(shared.log_weights),
-        }
-        return BackgroundPrediction(
-            self._spectral_density(shared),
-            self._intensity_second_moment(shared) if second_moment else None,
-            shared.total_rate,
-            diagnostics,
-        )
+        return self(params).spectral_density
 
 
-jax.tree_util.register_dataclass(
-    CatalogModel,
-    data_fields=[
-        "_intensity",
-        "_mean_intensity",
-        "_node_moments",
-        "_interpolation_index",
-        "_interpolation_weight",
-        "_intrinsic",
-        "_proposal_log_prob",
-        "_log_reference_frequencies",
-        "_query_log_frequencies",
-        "_frequencies",
-        "_amplitude",
-        "_redshift",
-        "_redshift_weights",
-        "_reference_distance",
-    ],
-    meta_fields=["merger_rate", "log_prob"],
+def _flatten_reweighted(
+    background: ReweightedCatalogBackground,
+) -> tuple[
+    tuple[jax.Array, Mapping[str, jax.Array], jax.Array, _CatalogMoments],
+    Callable[[Mapping[str, ArrayLike]], Population],
+]:
+    return (
+        background._intensity,
+        background._intrinsic,
+        background._proposal_log_prob,
+        background._moments,
+    ), background._population
+
+
+def _unflatten_reweighted(
+    population: Callable[[Mapping[str, ArrayLike]], Population],
+    children: tuple[jax.Array, Mapping[str, jax.Array], jax.Array, _CatalogMoments],
+) -> ReweightedCatalogBackground:
+    background = object.__new__(ReweightedCatalogBackground)
+    names = ("_intensity", "_intrinsic", "_proposal_log_prob", "_moments")
+    for name, value in zip(names, children):
+        object.__setattr__(background, name, value)
+    object.__setattr__(background, "_population", population)
+    return background
+
+
+jax.tree_util.register_pytree_node(
+    ReweightedCatalogBackground, _flatten_reweighted, _unflatten_reweighted
 )

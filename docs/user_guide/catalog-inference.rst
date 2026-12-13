@@ -12,7 +12,11 @@ reference redshift, face-on, and generates their intensities:
    import jax
    import numpy as np
 
-   from astrogwb.background.importance import CatalogModel, ReferenceCatalog
+   from astrogwb.background import (
+       CatalogBackground,
+       ReferenceCatalog,
+       ReweightedCatalogBackground,
+   )
    from astrogwb.populations import coba
    from astrogwb.waveform import WaveformConfig, waveform_generator
 
@@ -64,41 +68,43 @@ target parameters.
 
    import numpy as np
 
-   from astrogwb.rates import madau_dickinson_rate
+   from astrogwb.cosmology import FlatLCDM
+   from astrogwb.rates import EventRate, GaussLegendre, madau_dickinson
 
 
-   def intrinsic_log_prob(intrinsic, target):
-       return coba.bns(target, mass_model="uniform").log_prob(intrinsic)
-
-
-   def merger_rate(redshift, target):
-       return madau_dickinson_rate(
-           redshift,
-           target["gamma"],
-           target["kappa"],
-           target["z_peak"],
-           target["R0"],
-       )
-
-
+   rate = EventRate(merger_rate=madau_dickinson, cosmology=FlatLCDM)
    frequencies = np.arange(10.0, 200.0, 2.0)
-   model = CatalogModel.from_catalog(
+   background = CatalogBackground(
        catalog,
-       merger_rate=merger_rate,
-       log_prob=intrinsic_log_prob,
+       rate=rate,
        frequencies=frequencies,
-       num_redshift_nodes=32,
-       minimum_redshift=0.01,
-       maximum_redshift=20.0,
+       redshift=GaussLegendre(64, 0.01, 20.0),
    )
-   prediction = model(
-       {**params, "mass_width": 1.2, "H0": 70.0, "xi_0": 1.2, "xi_n": 1.91},
-       second_moment=True,
+   prediction = background(
+       {**params, "H0": 70.0, "xi_0": 1.2, "xi_n": 1.91}, second_moment=True
    )
 
-When the target intrinsic density matches the proposal throughout the analysis, pass
-``target_matches_proposal=True`` in place of ``log_prob`` to cache the unit-weight
-moments.
+The cosmology, propagation and merger-rate parameters vary at evaluation. The intrinsic
+target is fixed: with no ``target``, the catalog's own proposal is the target, the
+importance weights are one, and no density is evaluated. To reweight to a different
+intrinsic population, bind it at construction with ``target=coba.bns({**params,
+"mass_width": 1.2}, mass_model="uniform")``. The weights
+:math:`\exp(\log p - \log q)` are ordinary importance weights, computed once, and the
+relative effective sample size is reported in ``prediction.diagnostics``. The proposal
+must cover the target wherever it contributes. This is documented, not checked.
+
+To vary the intrinsic population during inference, use
+``ReweightedCatalogBackground(catalog, rate=rate, frequencies=frequencies,
+redshift=redshift, population=coba.bns)``. Its parameters are those of the rate
+together with the population's hyperparameters: at every call it binds
+``coba.bns(params)``, scores the catalog and forms the requested moments. It agrees
+with ``CatalogBackground`` for a fixed target evaluated at the same parameters. Use
+``functools.partial(coba.bns, mass_model="gaussian")`` to select a model family. The
+mean costs one density pass over the catalog; the dense second moment costs
+:math:`O(F_{\mathrm{ref}}^2 N)` at every point, so prefer ``CatalogBackground``
+when the population is fixed. Gradients with respect to population parameters are
+reliable for a smooth target inside its support, since a moving hard boundary changes
+which sources contribute. The proposal must cover the whole target family.
 
 ``prediction.spectral_density`` is the background’s mean, :math:`S_h = 2\mathcal
 R\langle I\rangle`, and ``prediction.intensity_second_moment`` is :math:`4\mathcal
@@ -120,7 +126,7 @@ detector-name pair and ``pack`` stacks them into that layout:
    c_12 = c_13 = c_23 = np.zeros_like(frequencies)
 
    experiment = DenseGaussianExperiment(
-       model,
+       background,
        {name: load_detector(name) for name in ("E1", "E2", "E3")},
        observation_time=1.0,
    )
@@ -139,6 +145,61 @@ detector-noise, count, intensity and polarization terms; the count term needs th
 prediction's ``total_merger_rate``, scoring does not. Its no-shot-noise limit, the
 diagonal detector noise alone, is ``DiagonalGaussianExperiment``, which takes the same
 arguments without ``key``, ``num_draws`` and ``generalized_orfs``.
+
+Fixed-population cosmology analysis
+-----------------------------------
+
+With the intrinsic population fixed, the catalog background is the right model: its
+importance weights are computed once. ``grid_log_likelihood`` sweeps the experiment
+over a grid of cosmological parameters under one compilation, with every other
+parameter fixed. It takes the experiment, the packed observation and the grids, and
+returns the log likelihood with the grid axes in the order of ``grids``; a leading batch
+axis of ``observed`` follows them. ``grid_log_prior`` evaluates the prior on the same
+grid.
+
+.. code:: python
+
+   import jax.numpy as jnp
+
+   from astrogwb.inference import grid_log_likelihood
+
+   grids = {"H0": jnp.linspace(60.0, 80.0, 5), "Omega_m": jnp.linspace(0.25, 0.35, 4)}
+   fixed = {name: value for name, value in params.items() if name not in grids}
+   fixed |= {"xi_0": 1.0, "xi_n": 1.91}
+   cosmology_grid = grid_log_likelihood(experiment, observed, grids, fixed=fixed)
+   assert cosmology_grid.shape == (5, 4)
+
+Varying-population example
+--------------------------
+
+To infer the population hyperparameters, build the experiment on a
+``ReweightedCatalogBackground``. The experiment is the same and so is the call: the
+population's hyperparameters are simply more entries of ``params``.
+
+.. code:: python
+
+   varying = ReweightedCatalogBackground(
+       catalog,
+       rate=rate,
+       frequencies=frequencies,
+       redshift=GaussLegendre(64, 0.01, 20.0),
+       population=lambda p: coba.bns(p, mass_model="uniform"),
+   )
+   varying_experiment = DenseGaussianExperiment(
+       varying,
+       {name: load_detector(name) for name in ("E1", "E2", "E3")},
+       observation_time=1.0,
+   )
+   widths = {"mass_width": jnp.linspace(1.2, 1.8, 3)}
+   fixed = {name: value for name, value in params.items() if name != "mass_width"}
+   fixed |= {"xi_0": 1.0, "xi_n": 1.91}
+   population_grid = grid_log_likelihood(
+       varying_experiment, observed, widths, fixed=fixed
+   )
+   assert population_grid.shape == (3,)
+
+Inside a NumPyro model, sample the parameters, call ``experiment.background`` once
+and score ``experiment.distribution(prediction)`` against the packed observation.
 
 Any pytree implementing ``BackgroundModel`` works in place of a catalog model, for
 example a ``jax.tree_util.Partial`` of a module-level function returning a

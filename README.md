@@ -29,14 +29,15 @@ simulation and the prediction:
 import jax
 import numpy as np
 
-from astrogwb.background.importance import CatalogModel, ReferenceCatalog
+from astrogwb.background import CatalogBackground, ReferenceCatalog
 from astrogwb.background.simulation import simulate_background
 from astrogwb.constants import SECONDS_PER_YEAR
+from astrogwb.cosmology import FlatLCDM
 from astrogwb.detector import load_detector, network_pairs
 from astrogwb.distributions.redshift import RedshiftDistribution
 from astrogwb.inference import DenseGaussianExperiment, DiagonalGaussianExperiment
 from astrogwb.populations import coba
-from astrogwb.rates import madau_dickinson_rate
+from astrogwb.rates import EventRate, GaussLegendre, madau_dickinson_rate
 from astrogwb.waveform import WaveformConfig, waveform_generator
 
 params = {
@@ -112,14 +113,11 @@ catalog = ReferenceCatalog.from_samples(
     reference_redshift=z_min,
     parameters=params,
 )
-model = CatalogModel.from_catalog(
+model = CatalogBackground(
     catalog,
-    merger_rate=merger_rate,
+    rate=EventRate(merger_rate=merger_rate, cosmology=FlatLCDM),
     frequencies=draw.frequencies,
-    minimum_redshift=z_min,
-    maximum_redshift=z_max,
-    num_redshift_nodes=32,
-    target_matches_proposal=True,
+    redshift=GaussLegendre(32, z_min, z_max),
 )
 strain_spectral_density = model.spectral_density(params)  # One value per frequency.
 ```
@@ -150,7 +148,7 @@ the catalog-inference and simulator-pipeline guides, and the API reference.
 
 ## Features
 
-- Analytic inspiral spectra and importance-weighted population predictions.
+- Importance-weighted population predictions from a reference catalog.
 - Detector responses, sensitivity curves, and network signal-to-noise ratios.
 - Segmented background simulations and a likelihood that includes shot noise.
 
