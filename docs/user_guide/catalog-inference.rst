@@ -23,7 +23,7 @@ proposal log density of the draws and the reference redshift:
        "gamma": 2.35,
        "kappa": 4.4,
        "z_peak": 2.14,
-       "local_merger_rate": 240.0,
+       "R0": 240.0,
        "minimum_mass": 1.0,
        "mass_width": 1.5,
    }
@@ -71,7 +71,7 @@ target parameters.
            target["gamma"],
            target["kappa"],
            target["z_peak"],
-           target["local_merger_rate"],
+           target["R0"],
        )
 
 

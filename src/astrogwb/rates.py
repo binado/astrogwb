@@ -1,4 +1,4 @@
-r"""Madau-Dickinson source-frame merger-rate density and its quadrature total.
+r"""Merger-rate densities, observer-frame event rates and redshift quadrature.
 
 Kept free of NumPyro, so analytic callers of :math:`\psi(z)` do not import it.
 """
@@ -6,13 +6,15 @@ Kept free of NumPyro, so analytic callers of :math:`\psi(z)` do not import it.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 
 import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
 
 from astrogwb.constants import SECONDS_PER_YEAR
-from astrogwb.cosmology import differential_comoving_volume
+from astrogwb.cosmology import FlatLCDM, differential_comoving_volume
+from astrogwb.distributions.interpolated import InterpolatedDistribution
 from astrogwb.utils import gauss_legendre_nodes_weights
 
 #: A source-frame merger-rate shape :math:`\psi(z)`, called as
@@ -27,12 +29,12 @@ def madau_dickinson_rate(
     gamma: ArrayLike,
     kappa: ArrayLike,
     z_peak: ArrayLike,
-    local_merger_rate: ArrayLike = 1.0,
+    R0: ArrayLike = 1.0,
 ) -> jax.Array:
     r"""Madau-like source-frame rate density in ``Gpc^-3 yr^-1``.
 
-    The ``local_merger_rate`` argument sets the value at zero redshift. With
-    the default ``local_merger_rate=1.0``, this returns the dimensionless shape
+    The ``R0`` argument sets the value at zero redshift. With
+    the default ``R0=1.0``, this returns the dimensionless shape
     :math:`\psi(z)` with :math:`\psi(0) = 1`.
 
     .. math::
@@ -55,14 +57,14 @@ def madau_dickinson_rate(
         High-redshift rate exponent.
     z_peak
         Redshift of the rate turnover.
-    local_merger_rate
+    R0
         Local merger rate density.
     """
     one_plus_z = 1.0 + jnp.asarray(redshift)
     # Promoted so the unary minus below type-checks (`numpy.bool_` has no `__neg__`).
     exponent = jnp.asarray(gamma) + jnp.asarray(kappa)
     normalization = 1.0 + (1.0 + z_peak) ** (-exponent)
-    return jnp.asarray(local_merger_rate) * (
+    return jnp.asarray(R0) * (
         normalization
         * one_plus_z**gamma
         / (1.0 + (one_plus_z / (1.0 + z_peak)) ** exponent)
@@ -92,39 +94,135 @@ def differential_merger_rate(
     return 1e-9 * rate / SECONDS_PER_YEAR
 
 
-def total_merger_rate(
-    minimum_redshift: ArrayLike,
-    maximum_redshift: ArrayLike,
-    merger_rate: Callable[[ArrayLike], ArrayLike],
-    hubble_constant: ArrayLike,
-    omega_m: ArrayLike,
-    *,
-    num_nodes: int = 64,
-) -> jax.Array:
-    """Integrate the observer-frame merger rate with Gauss-Legendre quadrature.
+def madau_dickinson(redshift: ArrayLike, params: Mapping[str, ArrayLike]) -> jax.Array:
+    """Madau-Dickinson rate density reading ``R0``, ``gamma``, ``kappa``, ``z_peak``.
+
+    Adapts :func:`madau_dickinson_rate` to the flat parameter mapping, so it
+    can be used as the ``merger_rate`` of :class:`EventRate`.
 
     Parameters
     ----------
-    minimum_redshift, maximum_redshift
-        Lower and upper redshift bounds. Array bounds broadcast to give
-        one integral per interval.
-    merger_rate
-        Callable returning the source-frame rate density in Gpc^-3 yr^-1
-        at the supplied redshifts.
-    hubble_constant, omega_m
-        Flat LambdaCDM cosmology, as in :mod:`astrogwb.cosmology`.
-    num_nodes
-        Number of Gauss-Legendre nodes per interval. Static under JIT.
-
-    Returns
-    -------
-    jax.Array
-        Observer-frame rate in mergers per second.
+    redshift
+        Redshift.
+    params
+        Hyperparameter values.
     """
-    redshift, weights = gauss_legendre_nodes_weights(
-        minimum_redshift, maximum_redshift, num_nodes
+    return madau_dickinson_rate(
+        redshift, params["gamma"], params["kappa"], params["z_peak"], params["R0"]
     )
-    integrand = differential_merger_rate(
-        redshift, merger_rate(redshift), hubble_constant, omega_m
-    )
-    return jnp.sum(weights * integrand, axis=-1)
+
+
+@dataclass(frozen=True)
+class GaussLegendre:
+    """Gauss-Legendre quadrature over a redshift interval.
+
+    Parameters
+    ----------
+    num_nodes
+        Number of nodes. Static under JIT.
+    minimum_redshift, maximum_redshift
+        Interval bounds.
+    """
+
+    num_nodes: int
+    minimum_redshift: ArrayLike
+    maximum_redshift: ArrayLike
+
+    def nodes_and_weights(self) -> tuple[jax.Array, jax.Array]:
+        """Nodes and weights of the rule, both of shape ``(num_nodes,)``."""
+        return gauss_legendre_nodes_weights(
+            self.minimum_redshift, self.maximum_redshift, self.num_nodes
+        )
+
+
+jax.tree_util.register_dataclass(
+    GaussLegendre,
+    data_fields=["minimum_redshift", "maximum_redshift"],
+    meta_fields=["num_nodes"],
+)
+
+
+@dataclass(frozen=True)
+class EventRate:
+    r"""Observer-frame event rate of a merger-rate density in a cosmology.
+
+    .. math::
+
+        \frac{\mathrm{d}\mathcal{R}}{\mathrm{d}z}
+        = \frac{R(z)}{1 + z}\frac{\mathrm{d}V_c}{\mathrm{d}z}
+
+    with the unit conversion from Gpc^-3 yr^-1 and the time dilation
+    :math:`1/(1+z)` applied once, here. Modified GW propagation
+    (``xi_0``, ``xi_n``) changes distances only, so it leaves the rate unchanged.
+
+    Parameters
+    ----------
+    merger_rate
+        Callable ``merger_rate(z, params)`` returning the source-frame rate
+        density in Gpc^-3 yr^-1.
+    cosmology
+        Factory ``cosmology(params)``, such as :class:`~astrogwb.cosmology.FlatLCDM`,
+        returning an object with a ``differential_comoving_volume(z)`` method.
+    """
+
+    merger_rate: SourceFrameDistributionFn
+    cosmology: Callable[[Mapping[str, ArrayLike]], FlatLCDM]
+
+    def differential_rate(
+        self, redshift: ArrayLike, params: Mapping[str, ArrayLike]
+    ) -> jax.Array:
+        """Mergers per second per unit redshift, all sky.
+
+        Parameters
+        ----------
+        redshift
+            Redshift.
+        params
+            Hyperparameter values.
+        """
+        redshift = jnp.asarray(redshift)
+        volume = self.cosmology(params).differential_comoving_volume(redshift)
+        rate = self.merger_rate(redshift, params) * volume / (1.0 + redshift)
+        return 1e-9 * rate / SECONDS_PER_YEAR
+
+    def total_rate(
+        self, params: Mapping[str, ArrayLike], *, redshift: GaussLegendre
+    ) -> jax.Array:
+        """Mergers per second over the redshift interval.
+
+        Parameters
+        ----------
+        params
+            Hyperparameter values.
+        redshift
+            Quadrature rule and interval.
+        """
+        nodes, weights = redshift.nodes_and_weights()
+        return jnp.sum(weights * self.differential_rate(nodes, params))
+
+    def redshift_distribution(
+        self,
+        params: Mapping[str, ArrayLike],
+        *,
+        redshift: GaussLegendre,
+        num_grid: int = 1000,
+    ) -> InterpolatedDistribution:
+        """Normalized redshift law proportional to :meth:`differential_rate`.
+
+        The density is interpolated on a uniform grid of ``num_grid`` points
+        over the interval, so its CDF agrees with :meth:`total_rate` to the
+        trapezoid error of that grid.
+
+        Parameters
+        ----------
+        params
+            Hyperparameter values.
+        redshift
+            Interval of the law. Its quadrature nodes are not used.
+        num_grid
+            Number of grid points of the interpolated density.
+        """
+        grid = jnp.linspace(
+            redshift.minimum_redshift, redshift.maximum_redshift, num_grid
+        )
+        return InterpolatedDistribution(grid, self.differential_rate(grid, params))
