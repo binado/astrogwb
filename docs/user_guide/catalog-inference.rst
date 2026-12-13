@@ -89,6 +89,19 @@ intrinsic population, bind it at construction with ``target=coba.bns({**params,
 relative effective sample size is reported in ``prediction.diagnostics``. The proposal
 must cover the target wherever it contributes. This is documented, not checked.
 
+To vary the intrinsic population during inference, use
+``ReweightedCatalogBackground(catalog, rate=rate, frequencies=frequencies,
+redshift=redshift, population=coba.bns)``. Its parameters are those of the rate
+together with the population's hyperparameters: at every call it binds
+``coba.bns(params)``, scores the catalog and forms the requested moments. It agrees
+with ``CatalogBackground`` for a fixed target evaluated at the same parameters. Use
+``functools.partial(coba.bns, mass_model="gaussian")`` to select a model family. The
+mean costs one density pass over the catalog; the dense second moment costs
+:math:`O(F_{\mathrm{ref}}^2 N)` at every point, so prefer ``CatalogBackground``
+when the population is fixed. Gradients with respect to population parameters are
+reliable for a smooth target inside its support, since a moving hard boundary changes
+which sources contribute. The proposal must cover the whole target family.
+
 ``prediction.spectral_density`` is the background’s mean, :math:`S_h = 2\mathcal
 R\langle I\rangle`, and ``prediction.intensity_second_moment`` is :math:`4\mathcal
 R\langle I I'\rangle`, the raw second moment that sets the shot noise of a Poisson

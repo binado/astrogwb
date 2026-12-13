@@ -22,6 +22,7 @@ Catalog models and diagnostics
    :nosignatures:
 
    ~background.CatalogBackground
+   ~background.ReweightedCatalogBackground
    ~background.importance.diagnostics.relative_ess
 
 Population models

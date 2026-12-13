@@ -31,6 +31,8 @@ computed once, so the weighted mean intensity and relative effective sample
 size are cached as well. Without a target the weights are one: no density is
 evaluated and no weight array is built. The proposal must cover the target
 wherever it contributes.
+:class:`ReweightedCatalogBackground` instead scores the catalog at every
+parameter point with the same moment kernels.
 
 The redshift nodes and the reference redshift are fixed, so the query
 frequencies, and with them :math:`W_z`, do not depend on the parameters. Each
@@ -42,7 +44,7 @@ W_z^T`, ``(Z, F, F)``, cost :math:`O(F_{\rm ref}^2 N)` and are formed only by
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 
 import jax
@@ -65,7 +67,7 @@ from .spectrum import (
     _redshift_nodes,
 )
 
-__all__ = ["CatalogBackground"]
+__all__ = ["CatalogBackground", "ReweightedCatalogBackground"]
 
 
 def _interpolation_weights(
@@ -229,6 +231,45 @@ jax.tree_util.register_dataclass(
 )
 
 
+def _static_moments(
+    catalog: ReferenceCatalog,
+    rate: EventRate,
+    frequencies: ArrayLike,
+    redshift: GaussLegendre,
+    mean_intensity: jax.Array,
+    relative_ess: jax.Array,
+) -> _CatalogMoments:
+    """The parameter-independent state of a catalog background, without a second moment."""
+    nodes, quadrature_weights = _redshift_nodes(redshift, catalog.reference_redshift)
+    query = _query_log_frequencies(frequencies, nodes, catalog.reference_redshift)
+    log_reference = jnp.log(jnp.asarray(catalog.frequencies))
+    index, weight = jax.vmap(_interpolation_weights, in_axes=(1, None))(
+        query, log_reference
+    )
+    scale = (1.0 + nodes) / (1.0 + catalog.reference_redshift)
+    return _CatalogMoments(
+        mean_intensity=mean_intensity,
+        node_moments=None,
+        relative_ess=relative_ess,
+        interpolation_index=index,
+        interpolation_weight=weight,
+        log_reference_frequencies=log_reference,
+        query_log_frequencies=jnp.asarray(query),
+        frequencies=jnp.asarray(frequencies, dtype=jnp.float64),
+        amplitude=jnp.asarray(scale**4),
+        redshift=jnp.asarray(nodes),
+        redshift_weights=jnp.asarray(quadrature_weights),
+        reference_distance=jnp.asarray(catalog.reference_distance, dtype=jnp.float64),
+        rate=rate,
+    )
+
+
+def _weighted_gram(intensity: jax.Array, weights: jax.Array | None) -> jax.Array:
+    r""":math:`I\,\mathrm{diag}(w)\,I^T / N` by column scaling, ``(F_ref, F_ref)``."""
+    scaled = intensity if weights is None else intensity * weights
+    return scaled @ intensity.T / intensity.shape[1]
+
+
 class CatalogBackground:
     r"""The background of a reference catalog and a fixed target population.
 
@@ -285,14 +326,6 @@ class CatalogBackground:
                 "reweighting needs the proposal density; the catalog was built "
                 "with store_log_prob=False"
             )
-        nodes, quadrature_weights = _redshift_nodes(
-            redshift, catalog.reference_redshift
-        )
-        query = _query_log_frequencies(frequencies, nodes, catalog.reference_redshift)
-        log_reference = jnp.log(jnp.asarray(catalog.frequencies))
-        index, weight = jax.vmap(_interpolation_weights, in_axes=(1, None))(
-            query, log_reference
-        )
         intensity = jnp.asarray(catalog.intensity, dtype=jnp.float64)
         num_samples = intensity.shape[1]
         if target is None:
@@ -306,23 +339,8 @@ class CatalogBackground:
             weights = jnp.exp(log_weights)
             mean_intensity = intensity @ weights / num_samples
             effective = relative_ess(log_weights)
-        scale = (1.0 + nodes) / (1.0 + catalog.reference_redshift)
-        moments = _CatalogMoments(
-            mean_intensity=mean_intensity,
-            node_moments=None,
-            relative_ess=effective,
-            interpolation_index=index,
-            interpolation_weight=weight,
-            log_reference_frequencies=log_reference,
-            query_log_frequencies=jnp.asarray(query),
-            frequencies=jnp.asarray(frequencies, dtype=jnp.float64),
-            amplitude=jnp.asarray(scale**4),
-            redshift=jnp.asarray(nodes),
-            redshift_weights=jnp.asarray(quadrature_weights),
-            reference_distance=jnp.asarray(
-                catalog.reference_distance, dtype=jnp.float64
-            ),
-            rate=rate,
+        moments = _static_moments(
+            catalog, rate, frequencies, redshift, mean_intensity, effective
         )
         object.__setattr__(self, "_intensity", intensity)
         object.__setattr__(self, "_weights", weights)
@@ -347,13 +365,7 @@ class CatalogBackground:
         """
         if not second_moment or self._moments.node_moments is not None:
             return self._moments
-        num_samples = self._intensity.shape[1]
-        scaled = (
-            self._intensity
-            if self._weights is None
-            else self._intensity * self._weights
-        )
-        gram = scaled @ self._intensity.T / num_samples
+        gram = _weighted_gram(self._intensity, self._weights)
         moments = self._moments
         return replace(
             moments,
@@ -489,4 +501,172 @@ def _unflatten_background(
 
 jax.tree_util.register_pytree_node(
     CatalogBackground, _flatten_background, _unflatten_background
+)
+
+
+class ReweightedCatalogBackground:
+    r"""The background of a reference catalog reweighted at every parameter point.
+
+    A :class:`~astrogwb.background.BackgroundModel` whose parameters are those
+    of the :class:`~astrogwb.rates.EventRate` together with the
+    hyperparameters of ``population``. At each call the target is bound to the
+    parameters, the catalog's intrinsic draws are scored, and the weights
+    :math:`w_i = \exp(\log p - \log q)` form only the requested moments. Its
+    predictions equal those of :class:`CatalogBackground` with the fixed target
+    ``population(params)``, and share its moment kernels.
+
+    The proposal that drew the catalog must cover the target wherever it
+    contributes: this is documented, not checked. Population gradients are
+    reliable for a smooth target inside its support. Where a hard support
+    boundary moves, the set of contributing sources changes discontinuously.
+
+    The mean needs one density pass, :math:`O(F_{\rm ref} N)`. The dense
+    second moment costs :math:`O(F_{\rm ref}^2 N)` at every point, so prefer
+    :class:`CatalogBackground` when the intrinsic population is fixed. A
+    low-rank alternative is tracked in issue 517.
+
+    Parameters
+    ----------
+    catalog
+        Reference intensities, intrinsic draws, proposal density and geometry.
+    rate
+        Observer-frame event rate.
+    frequencies
+        Observed frequency grid in Hz, ``(F,)``.
+    redshift
+        Quadrature rule and interval of the redshift integral. The lower edge
+        must be at or above the catalog's reference redshift.
+    population
+        Factory of the target intrinsic population from the model parameters,
+        such as :func:`astrogwb.populations.coba.bns`. Static: each factory is
+        a distinct compilation.
+
+    Raises
+    ------
+    ValueError
+        If the redshift interval is invalid, or the catalog was built with
+        ``store_log_prob=False``.
+    """
+
+    _intensity: jax.Array
+    _intrinsic: Mapping[str, jax.Array]
+    _proposal_log_prob: jax.Array
+    _moments: _CatalogMoments
+    _population: Callable[[Mapping[str, ArrayLike]], Population]
+
+    def __init__(
+        self,
+        catalog: ReferenceCatalog,
+        *,
+        rate: EventRate,
+        frequencies: ArrayLike,
+        redshift: GaussLegendre,
+        population: Callable[[Mapping[str, ArrayLike]], Population],
+    ) -> None:
+        if catalog.proposal_log_prob is None:
+            raise ValueError(
+                "reweighting needs the proposal density; the catalog was built "
+                "with store_log_prob=False"
+            )
+        intensity = jnp.asarray(catalog.intensity, dtype=jnp.float64)
+        moments = _static_moments(
+            catalog,
+            rate,
+            frequencies,
+            redshift,
+            jnp.zeros(intensity.shape[0]),
+            jnp.asarray(1.0),
+        )
+        object.__setattr__(self, "_intensity", intensity)
+        object.__setattr__(
+            self,
+            "_intrinsic",
+            {name: jnp.asarray(value) for name, value in catalog.intrinsic.items()},
+        )
+        object.__setattr__(
+            self,
+            "_proposal_log_prob",
+            jnp.asarray(catalog.proposal_log_prob, dtype=jnp.float64),
+        )
+        object.__setattr__(self, "_moments", moments)
+        object.__setattr__(self, "_population", population)
+
+    @property
+    def frequencies(self) -> jax.Array:
+        """The observed frequency grid in Hz, ``(F,)``."""
+        return self._moments.frequencies
+
+    def __call__(
+        self, params: Mapping[str, ArrayLike], *, second_moment: bool = False
+    ) -> BackgroundPrediction:
+        r"""The spectral density, the intensity second moment and the diagnostics at ``params``.
+
+        Parameters
+        ----------
+        params
+            Model parameter values, including the population hyperparameters.
+        second_moment
+            Whether to predict the intensity second moment, at cost
+            :math:`O(F_{\rm ref}^2 N)`; static.
+        """
+        log_weights = (
+            self._population(params).log_prob(self._intrinsic) - self._proposal_log_prob
+        )
+        weights = jnp.exp(log_weights)
+        node_moments = None
+        if second_moment:
+            moments = self._moments
+            node_moments = _node_moments(
+                moments.interpolation_index,
+                moments.interpolation_weight,
+                _weighted_gram(self._intensity, weights),
+                moments.amplitude,
+            )
+        moments = replace(
+            self._moments,
+            mean_intensity=self._intensity @ weights / self._intensity.shape[1],
+            node_moments=node_moments,
+            relative_ess=relative_ess(log_weights),
+        )
+        return moments(params, second_moment=second_moment)
+
+    def spectral_density(self, params: Mapping[str, ArrayLike]) -> jax.Array:
+        r"""The spectral density :math:`S_h` at ``params``, ``(F,)``.
+
+        Parameters
+        ----------
+        params
+            Model parameter values, including the population hyperparameters.
+        """
+        return self(params).spectral_density
+
+
+def _flatten_reweighted(
+    background: ReweightedCatalogBackground,
+) -> tuple[
+    tuple[jax.Array, Mapping[str, jax.Array], jax.Array, _CatalogMoments],
+    Callable[[Mapping[str, ArrayLike]], Population],
+]:
+    return (
+        background._intensity,
+        background._intrinsic,
+        background._proposal_log_prob,
+        background._moments,
+    ), background._population
+
+
+def _unflatten_reweighted(
+    population: Callable[[Mapping[str, ArrayLike]], Population],
+    children: tuple[jax.Array, Mapping[str, jax.Array], jax.Array, _CatalogMoments],
+) -> ReweightedCatalogBackground:
+    background = object.__new__(ReweightedCatalogBackground)
+    names = ("_intensity", "_intrinsic", "_proposal_log_prob", "_moments")
+    for name, value in zip(names, children):
+        object.__setattr__(background, name, value)
+    object.__setattr__(background, "_population", population)
+    return background
+
+
+jax.tree_util.register_pytree_node(
+    ReweightedCatalogBackground, _flatten_reweighted, _unflatten_reweighted
 )
