@@ -19,6 +19,7 @@ Cosmology
    ~cosmology.comoving_distance
    ~cosmology.luminosity_distance
    ~cosmology.differential_comoving_volume
+   ~cosmology.FlatLCDM
 
 Merger rates
 ------------
@@ -30,4 +31,6 @@ Merger rates
    ~rates.SourceFrameDistributionFn
    ~rates.madau_dickinson_rate
    ~rates.differential_merger_rate
-   ~rates.total_merger_rate
+   ~rates.madau_dickinson
+   ~rates.GaussLegendre
+   ~rates.EventRate

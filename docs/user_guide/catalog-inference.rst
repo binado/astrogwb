@@ -15,7 +15,6 @@ proposal log density of the draws and the reference redshift:
 
    from astrogwb.background.importance import CatalogModel, ReferenceCatalog
    from astrogwb.populations import coba
-   from astrogwb.utils.numpyro import sample_and_logprob
    from astrogwb.waveform import WaveformConfig, waveform_generator
 
    params = {
@@ -24,7 +23,7 @@ proposal log density of the draws and the reference redshift:
        "gamma": 2.35,
        "kappa": 4.4,
        "z_peak": 2.14,
-       "local_merger_rate": 240.0,
+       "R0": 240.0,
        "minimum_mass": 1.0,
        "mass_width": 1.5,
    }
@@ -36,17 +35,13 @@ proposal log density of the draws and the reference redshift:
        sampling_frequency=4096.0,
        frequency_resolution=1.0,
    )
-   mass_sites = ("source_frame_mass_1", "source_frame_mass_2")
-   samples, proposal_log_prob = sample_and_logprob(
-       coba.source_model(params, mass_model="uniform"),
-       jax.random.key(42),
-       num_samples=1024,
-       density_sites=mass_sites,
-   )
+   population = coba.bns(params, mass_model="uniform")
+   samples, proposal_log_prob = population.sample_and_log_prob(jax.random.key(42), 1024)
+   intrinsic_sites = tuple(samples)
    catalog = ReferenceCatalog.from_samples(
        waveform_generator(waveform),
        samples,
-       intrinsic_sites=mass_sites,
+       intrinsic_sites=intrinsic_sites,
        proposal_log_prob=proposal_log_prob,
        reference_redshift=0.01,
        parameters=params,
@@ -56,22 +51,18 @@ A spectrum prediction uses the reference catalog, with every source placed at a 
 reference redshift and face-on, so that a source at any redshift is a rescaling of its
 reference power. Intrinsic parameters are reweighted to a target population; redshift is
 integrated by quadrature. The proposal and target log densities must use the same
-variables and measure. Here the spin and tidal distributions are shared, so their
-densities cancel and only the ordered mass pair enters the ratio.
+variables and measure, so the target density is the same population evaluated at the
+target parameters.
 
 .. code:: python
 
-   import jax.numpy as jnp
    import numpy as np
 
    from astrogwb.rates import madau_dickinson_rate
 
 
-   def ordered_mass_log_prob(intrinsic, target):
-       primary, secondary = (intrinsic[name] for name in mass_sites)
-       low, width = target["minimum_mass"], target["mass_width"]
-       support = (low <= secondary) & (secondary <= primary) & (primary <= low + width)
-       return jnp.where(support, jnp.log(2.0) - 2.0 * jnp.log(width), -jnp.inf)
+   def intrinsic_log_prob(intrinsic, target):
+       return coba.bns(target, mass_model="uniform").log_prob(intrinsic)
 
 
    def merger_rate(redshift, target):
@@ -80,7 +71,7 @@ densities cancel and only the ordered mass pair enters the ratio.
            target["gamma"],
            target["kappa"],
            target["z_peak"],
-           target["local_merger_rate"],
+           target["R0"],
        )
 
 
@@ -88,7 +79,7 @@ densities cancel and only the ordered mass pair enters the ratio.
    model = CatalogModel.from_catalog(
        catalog,
        merger_rate=merger_rate,
-       log_prob=ordered_mass_log_prob,
+       log_prob=intrinsic_log_prob,
        frequencies=frequencies,
        num_redshift_nodes=32,
        minimum_redshift=0.01,

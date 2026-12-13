@@ -22,11 +22,12 @@ import numpy as np
 import numpyro
 from jax.typing import ArrayLike
 
+from astrogwb.distributions import UniformCosineDistribution
 from astrogwb.distributions.redshift.base import RedshiftDistribution
 from astrogwb.populations import coba
+from astrogwb.populations._handlers import sample_and_logprob
 from astrogwb.rates import madau_dickinson_rate
 from astrogwb.utils import years_to_seconds
-from astrogwb.utils.numpyro import sample_model
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from astrogwb_mock_population import distance_model, extrinsic_priors
@@ -54,7 +55,7 @@ HYPERPARAMETERS: dict[str, float] = {
     "gamma": 1.42,
     "kappa": 4.62,
     "z_peak": 1.84,
-    "local_merger_rate": 770.0,
+    "R0": 770.0,
     "minimum_mass": 1.0,
     "mass_width": 1.5,
 }
@@ -73,7 +74,7 @@ def merger_rate(redshift: ArrayLike, parameters: Mapping[str, ArrayLike]) -> jax
         parameters["gamma"],
         parameters["kappa"],
         parameters["z_peak"],
-        parameters["local_merger_rate"],
+        parameters["R0"],
     )
 
 
@@ -93,11 +94,14 @@ def main() -> None:
 
     def source() -> None:
         distance_model(redshift)()
-        coba.source_model(HYPERPARAMETERS, mass_model="uniform")()
+        coba.bns(HYPERPARAMETERS, mass_model="uniform")()
+        numpyro.sample("inclination", UniformCosineDistribution())
         for name, prior in extrinsic_priors((-seconds / 2, seconds / 2)).items():
             numpyro.sample(name, prior)
 
-    samples = sample_model(source, source_key, count)
+    samples, _ = sample_and_logprob(
+        source, source_key, num_samples=count, density_sites=()
+    )
     events = {name: np.asarray(samples[name], dtype=float).tolist() for name in COLUMNS}
     payload = {
         "population": "bns_coba, uniform masses",

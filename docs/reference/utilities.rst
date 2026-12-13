@@ -53,8 +53,3 @@ Advanced utilities
    ~utils.require_x64
    ~utils.stack_pairs
    ~utils.unstack_pairs
-   ~utils.numpyro.InverseCDF
-   ~utils.numpyro.Sampling
-   ~utils.numpyro.sample_and_logprob
-   ~utils.numpyro.sample_model
-   ~utils.numpyro.sample_sources_qmc

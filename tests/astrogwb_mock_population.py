@@ -21,21 +21,18 @@ import numpy as np
 import numpyro
 import numpyro.distributions as dist
 from jax.typing import ArrayLike
-from numpyro import handlers
 
 from astrogwb.background.importance import CatalogModel, ReferenceCatalog
 from astrogwb.constants import ISCO_ALPHA
 from astrogwb.distributions.orientation import UniformCosineDistribution
 from astrogwb.distributions.redshift.base import RedshiftDistribution
-from astrogwb.populations import coba
-from astrogwb.populations._types import SourceModel
-from astrogwb.rates import madau_dickinson_rate
-from astrogwb.utils.numpyro import (
+from astrogwb.populations import Population, coba
+from astrogwb.populations._handlers import (
     Sampling,
     sample_and_logprob,
-    sample_model,
     sample_sources_qmc,
 )
+from astrogwb.rates import madau_dickinson_rate
 from astrogwb.waveform import (
     WaveformConfig,
     WaveformGenerator,
@@ -50,11 +47,11 @@ class IntensityData(TypedDict):
 
 
 type MergerRate = Callable[[ArrayLike, Mapping[str, ArrayLike]], jax.Array]
-type SourceModelFactory = Callable[[Mapping[str, ArrayLike]], SourceModel]
+type SourcePopulationFactory = Callable[[Mapping[str, ArrayLike]], Population]
 
 #: A source-frame merger rate and an intrinsic source model, both taking one
 #: hyperparameter mapping.
-type MockPopulation = tuple[MergerRate, SourceModelFactory]
+type MockPopulation = tuple[MergerRate, SourcePopulationFactory]
 
 #: The extrinsic sites of a physical source.
 EXTRINSIC_SITES = (
@@ -104,7 +101,7 @@ def distance_model(redshift: RedshiftDistribution) -> Callable[[], None]:
 
 def source_draw_model(
     redshift: RedshiftDistribution,
-    source_model: SourceModel,
+    source_model: Population,
     *,
     coa_time_bounds: tuple[float, float] = (-0.5, 0.5),
 ) -> Callable[[], None]:
@@ -113,6 +110,7 @@ def source_draw_model(
     def model() -> None:
         distance_model(redshift)()
         source_model()
+        numpyro.sample("inclination", UniformCosineDistribution(validate_args=True))
         for name, prior in extrinsic_priors(coa_time_bounds).items():
             numpyro.sample(name, prior)
 
@@ -126,7 +124,7 @@ def population_models(
     minimum_redshift: float = 0.3,
     maximum_redshift: float = 20.0,
     n_grid: int = 256,
-) -> tuple[RedshiftDistribution, SourceModel]:
+) -> tuple[RedshiftDistribution, Population]:
     """Build the redshift sampler and source model for replay tests."""
     merger_rate, source_model = population
     return (
@@ -149,7 +147,7 @@ def derived_columns(
     """Replay a population's model at fixed source values, returning declared outputs.
 
     Sample sites take the supplied values and deterministic outputs are
-    recomputed through :func:`astrogwb.utils.numpyro.sample_and_logprob`.
+    recomputed through :func:`astrogwb.populations._handlers.sample_and_logprob`.
     """
     model = source_draw_model(*population_models(population, params))
     outputs, _ = sample_and_logprob(model, density_sites=(), values=sources)
@@ -157,7 +155,7 @@ def derived_columns(
 
 
 #: Hyperparameters the mock injection is drawn at and built at.
-#: ``local_merger_rate`` is in Gpc^-3 yr^-1; the rest feed the Madau-Dickinson
+#: ``R0`` is in Gpc^-3 yr^-1; the rest feed the Madau-Dickinson
 #: rate shape and the flat-LambdaCDM cosmology. ``xi_0 = 1`` reduces modified
 #: propagation exactly to GR, so a catalog drawn without ``xi_0`` is its own
 #: proposal against a target evaluated with it.
@@ -169,7 +167,7 @@ FIDUCIALS: dict[str, float] = {
     "gamma": 1.42,
     "kappa": 4.62,
     "z_peak": 1.84,
-    "local_merger_rate": 770.0,
+    "R0": 770.0,
     "minimum_mass": 1.0,
     "mass_width": 1.5,
 }
@@ -206,20 +204,20 @@ def make_redshift_grid(n_grid: int = N_GRID) -> jax.Array:
 def mock_merger_rate(redshift: ArrayLike, params: Mapping[str, ArrayLike]) -> jax.Array:
     """The Madau-Dickinson rate in ``Gpc^-3 yr^-1`` at ``params``.
 
-    Dimensionless shape when ``local_merger_rate`` is absent.
+    Dimensionless shape when ``R0`` is absent.
     """
     return madau_dickinson_rate(
         redshift,
         params["gamma"],
         params["kappa"],
         params["z_peak"],
-        params.get("local_merger_rate", 1.0),
+        params.get("R0", 1.0),
     )
 
 
-def uniform_source_model(params: Mapping[str, ArrayLike]) -> SourceModel:
-    """The COBA BNS intrinsic model with ordered uniform masses."""
-    return coba.source_model(params, mass_model="uniform")
+def uniform_source_model(params: Mapping[str, ArrayLike]) -> Population:
+    """The COBA BNS intrinsic population with ordered uniform masses."""
+    return coba.bns(params, mass_model="uniform")
 
 
 def mock_population() -> MockPopulation:
@@ -341,10 +339,12 @@ def draw_bns_sources(
 
     The pinned site takes no Sobol coordinate.
     """
-    model = handlers.condition(
-        uniform_source_model(parameters), data={"inclination": 0.0}
-    )
-    samples = sample_model(model, key, num_samples, sampling=sampling)
+    population = uniform_source_model(parameters)
+    if sampling == "sobol":
+        samples = population.sample_qmc(key, num_samples)
+    else:
+        samples = population.sample(key, num_samples)
+    samples["inclination"] = jnp.zeros(num_samples)
     return {name: np.asarray(values) for name, values in samples.items()}
 
 

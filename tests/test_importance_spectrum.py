@@ -38,9 +38,9 @@ from astrogwb.background.importance.spectrum import (
 from astrogwb.constants import SECONDS_PER_YEAR
 from astrogwb.cosmology import log_gw_em_ratio, luminosity_distance
 from astrogwb.distributions.mass import MaxOfTwoUniformsDistribution
+from astrogwb.populations._handlers import Sampling, sample_and_logprob
 from astrogwb.rates import differential_merger_rate, madau_dickinson_rate
 from astrogwb.utils import gauss_legendre_nodes_weights
-from astrogwb.utils.numpyro import Sampling, sample_and_logprob
 from astrogwb.waveform import WaveformConfig, inclination_factor, waveform_generator
 
 #: Relative second moment <P^2>/<P>^2 for unit-mean inclination response draws.
@@ -129,7 +129,7 @@ def reference_setup() -> ReferenceSetup:
             "gamma": 1.42,
             "kappa": 4.62,
             "z_peak": 1.84,
-            "local_merger_rate": 770.0,
+            "R0": 770.0,
             "minimum_mass": 1.0,
             "mass_width": 1.5,
         },
@@ -588,10 +588,8 @@ def test_phinney_kernel_times_the_distance_ratio_squared_is_the_rate_density(
     )
 
 
-@pytest.mark.parametrize(
-    ("parameter", "exponent"), [("H0", -1.0), ("local_merger_rate", 1.0)]
-)
-def test_spectrum_scales_as_a_power_of_h0_and_the_local_merger_rate(
+@pytest.mark.parametrize(("parameter", "exponent"), [("H0", -1.0), ("R0", 1.0)])
+def test_spectrum_scales_as_a_power_of_h0_and_the_R0(
     parameter: str, exponent: float
 ) -> None:
     """``S ~ 1/H0`` and ``S ~ R0``: the exponents the cosmology and kernel imply."""
