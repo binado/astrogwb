@@ -1,14 +1,9 @@
-from .gaussian import (
-    DenseGaussianLikelihood,
-    DiagonalGaussianLikelihood,
-    GaussianLikelihood,
-)
+from .gaussian import DenseGaussianExperiment, DiagonalGaussianExperiment
 from .grid import grid_log_likelihood, grid_log_prior
 
 __all__ = [
-    "DenseGaussianLikelihood",
-    "DiagonalGaussianLikelihood",
-    "GaussianLikelihood",
+    "DenseGaussianExperiment",
+    "DiagonalGaussianExperiment",
     "grid_log_likelihood",
     "grid_log_prior",
 ]

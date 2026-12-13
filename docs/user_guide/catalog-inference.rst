@@ -106,34 +106,42 @@ moments.
 ``prediction.spectral_density`` is the background’s mean, :math:`S_h = 2\mathcal
 R\langle I\rangle`, and ``prediction.intensity_second_moment`` is :math:`4\mathcal
 R\langle I I'\rangle`, the raw second moment that sets the shot noise of a Poisson
-catalog. A detector network’s likelihood of its per-pair cross powers is the dense
-Gaussian with covariance ``Sigma + intensity_second_moment * connected_overlap / T``
-(elementwise), with ``Sigma`` the detector noise, ``connected_overlap`` the network’s
-sky and polarization average and ``T`` the observation time. The likelihood builds the
-network from the detectors; the data are keyed by the sorted detector-name pair:
+catalog. A detector network’s cross powers are Gaussian with the dense covariance
+``Sigma + intensity_second_moment * connected_overlap / T`` (elementwise), with
+``Sigma`` the detector noise, ``connected_overlap`` the network’s sky and polarization
+average and ``T`` the observation time in Julian years. An experiment resolves the
+network from the detectors once and holds no observations; calling it returns a NumPyro
+distribution over one packed cross-power vector. The data are keyed by the sorted
+detector-name pair and ``pack`` stacks them into that layout:
 
 .. code:: python
 
    from astrogwb.detector import load_detector
-   from astrogwb.inference import DenseGaussianLikelihood
+   from astrogwb.inference import DenseGaussianExperiment
 
    # Placeholder observations on the model frequency grid.
    c_12 = c_13 = c_23 = np.zeros_like(frequencies)
 
-   likelihood = DenseGaussianLikelihood(
+   experiment = DenseGaussianExperiment(
        model,
        {name: load_detector(name) for name in ("E1", "E2", "E3")},
-       frequencies=frequencies,
        observation_time=1.0,
-       observed={("E1", "E2"): c_12, ("E1", "E3"): c_13, ("E2", "E3"): c_23},
    )
-   log_likelihood, extras = likelihood.log_likelihood(params)
+   observed = experiment.pack({("E1", "E2"): c_12, ("E1", "E3"): c_13, ("E2", "E3"): c_23})
+   log_likelihood = experiment(params).log_prob(observed)
+   mocks = experiment(params).sample(jax.random.key(0), sample_shape=(32,))
 
-``likelihood.masked_generalized_orfs`` holds the network's four weighted generalized ORFs and
-``likelihood.covariance_components(params)`` splits the covariance into its
-detector-noise, count, intensity and polarization terms. Its no-shot-noise limit,
-the diagonal detector noise alone, is ``DiagonalGaussianLikelihood``, which takes the
-same arguments without ``key``, ``num_draws`` and ``generalized_orfs``.
+``experiment.unpack`` restores the pair-keyed arrays, with ``NaN`` in masked bins.
+``experiment(params)`` is exactly ``experiment.distribution(experiment.background(params))``:
+inside a NumPyro model, call ``experiment.background(params)`` once to record
+``prediction.total_merger_rate`` and ``prediction.diagnostics`` as deterministic sites,
+then score ``experiment.distribution(prediction)``. ``experiment.masked_generalized_orfs``
+holds the network's four weighted generalized ORFs and
+``experiment.covariance_components(prediction)`` splits the covariance into its
+detector-noise, count, intensity and polarization terms; the count term needs the
+prediction's ``total_merger_rate``, scoring does not. Its no-shot-noise limit, the
+diagonal detector noise alone, is ``DiagonalGaussianExperiment``, which takes the same
+arguments without ``key``, ``num_draws`` and ``generalized_orfs``.
 
 Any pytree implementing ``BackgroundModel`` works in place of a catalog model, for
 example a ``jax.tree_util.Partial`` of a module-level function returning a

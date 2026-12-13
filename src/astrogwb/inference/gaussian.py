@@ -1,4 +1,4 @@
-r"""The Gaussian likelihoods of the stacked per-pair cross powers.
+r"""Gaussian experiments for the stacked per-pair cross powers.
 
 The data are the cross powers :math:`d_{ab,k}` of every distinct detector pair
 and frequency bin a network measures, flattened pair-major and restricted to
@@ -22,31 +22,34 @@ network's generalized ORFs
 (:func:`~astrogwb.detector.generalized_overlap_reduction_function`) in the
 units of the normalized isotropic ORF, which does not.
 
-A :class:`DenseGaussianLikelihood` is one network with the full covariance;
-its :meth:`~DenseGaussianLikelihood.covariance_components` split :math:`C`
-into the paper's detector-noise, count, intensity, linear- and
-circular-polarization terms. A :class:`DiagonalGaussianLikelihood` is its
-limit without shot noise, the diagonal detector noise alone. Either one's
-``log_likelihood`` predicts, factorizes :math:`C` once and scores every data
-realization it holds against the one factor; :class:`GaussianLikelihood` is
-what their consumers need of them.
+An experiment holds no observations. ``experiment(params)`` is a NumPyro
+distribution over one stacked cross-power vector: its ``log_prob`` scores
+observations, its ``sample`` draws Gaussian mocks of the same layout.
+:class:`DenseGaussianExperiment` has the full covariance, and its
+:meth:`~DenseGaussianExperiment.covariance_components` split :math:`C` into
+the paper's detector-noise, count, intensity, linear- and circular-polarization
+terms. :class:`DiagonalGaussianExperiment` is its limit without shot noise, the
+diagonal detector noise alone.
 """
 
 from __future__ import annotations
 
-import math
-from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, ClassVar, NamedTuple, Protocol, Self
+from typing import Any, ClassVar, Self
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.scipy.linalg import solve_triangular
+import numpyro.distributions as dist
 from jax.typing import ArrayLike
 
-from astrogwb.background.model import BackgroundModel, BackgroundPrediction
+from astrogwb.background.model import (
+    BackgroundModel,
+    BackgroundPrediction,
+    _prepare_background,
+    _PreparedBackground,
+)
 from astrogwb.detector import (
     NORMALIZED_ORF_SCALE,
     Network,
@@ -55,18 +58,12 @@ from astrogwb.detector import (
     network_pairs,
     pair_cross_power_std,
 )
-from astrogwb.utils import PairName, stack_pairs, years_to_seconds
+from astrogwb.utils import PairName, stack_pairs, unstack_pairs, years_to_seconds
 from astrogwb.waveform.intensity import QUADRUPOLE_STOKES_WEIGHTS, StokesPair
 
-__all__ = [
-    "DenseGaussianLikelihood",
-    "DiagonalGaussianLikelihood",
-    "GaussianLikelihood",
-]
+__all__ = ["DenseGaussianExperiment", "DiagonalGaussianExperiment"]
 
-_LOG_TWO_PI = math.log(2.0 * math.pi)
-
-#: The generalized ORFs the quadrupole weights, the ones a dense likelihood keeps.
+#: The generalized ORFs the quadrupole weights, the ones a dense experiment keeps.
 _WEIGHTED_PAIRS: tuple[StokesPair, ...] = tuple(QUADRUPOLE_STOKES_WEIGHTS)
 
 #: The generalized ORFs behind each Stokes term of the connected covariance.
@@ -97,7 +94,7 @@ def _weighted_orfs[T](orfs: Mapping[StokesPair, T]) -> dict[StokesPair, T]:
     missing = [pair for pair in _WEIGHTED_PAIRS if pair not in orfs]
     if missing:
         raise ValueError(
-            f"the dense likelihood needs the generalized ORFs {list(_WEIGHTED_PAIRS)}; "
+            f"the dense experiment needs the generalized ORFs {list(_WEIGHTED_PAIRS)}; "
             f"missing {missing}"
         )
     return {pair: orfs[pair] for pair in _WEIGHTED_PAIRS}
@@ -201,6 +198,17 @@ class _Network:
         flat = jnp.reshape(values, (*values.shape[:-2], -1))
         return flat[..., self.keep]
 
+    def expand(self, vector: ArrayLike) -> dict[PairName, jax.Array]:
+        """``(..., D)`` counted values as pair-keyed ``(..., F)`` arrays, ``NaN`` elsewhere."""
+        vector = jnp.asarray(vector)
+        flat = jnp.full((*vector.shape[:-1], len(self.pairs) * self.num_bins), jnp.nan)
+        grid = (
+            flat.at[..., self.keep]
+            .set(vector)
+            .reshape(*vector.shape[:-1], len(self.pairs), self.num_bins)
+        )
+        return unstack_pairs(grid, self.pairs)
+
     def restrict(self, values: ArrayLike) -> jax.Array:
         """``(P, F, P, F)`` pair-pair values on the counted entries, ``(D, D)``.
 
@@ -249,114 +257,6 @@ jax.tree_util.register_dataclass(
 )
 
 
-class _Factor(Protocol):
-    """A Gaussian on a network's counted entries, factorized."""
-
-    @property
-    def mean(self) -> jax.Array:
-        """The mean, ``(D,)``."""
-        ...
-
-    @property
-    def log_det(self) -> jax.Array:
-        r""":math:`\ln\det C`, ``()``."""
-        ...
-
-    def covariance(self) -> jax.Array:
-        """The covariance :math:`C`, ``(D, D)``."""
-        ...
-
-    def whiten(self, values: ArrayLike) -> jax.Array:
-        r""":math:`L^{-1} \mathbf x` for ``values`` ``(..., D)``, ``(..., D)``."""
-        ...
-
-    def solve(self, values: ArrayLike) -> jax.Array:
-        r""":math:`C^{-1} \mathbf x` for ``values`` ``(..., D)``, ``(..., D)``."""
-        ...
-
-
-class _DiagonalFactor(NamedTuple):
-    r"""A Gaussian of diagonal covariance :math:`C = \mathrm{diag}(\sigma^2)`.
-
-    Attributes
-    ----------
-    mean
-        The mean, ``(D,)``.
-    scale
-        The standard deviation :math:`\sigma`, ``(D,)``.
-    """
-
-    mean: jax.Array
-    scale: jax.Array
-
-    @property
-    def log_det(self) -> jax.Array:
-        r""":math:`\ln\det C = 2 \sum \ln\sigma`, ``()``."""
-        return 2.0 * jnp.sum(jnp.log(self.scale))
-
-    def covariance(self) -> jax.Array:
-        r"""The covariance :math:`\mathrm{diag}(\sigma^2)`, ``(D, D)``."""
-        return jnp.diag(self.scale**2)
-
-    def whiten(self, values: ArrayLike) -> jax.Array:
-        r""":math:`\mathbf x / \sigma` for ``values`` ``(..., D)``, ``(..., D)``."""
-        return jnp.asarray(values) / self.scale
-
-    def solve(self, values: ArrayLike) -> jax.Array:
-        r""":math:`\mathbf x / \sigma^2` for ``values`` ``(..., D)``, ``(..., D)``."""
-        return jnp.asarray(values) / self.scale**2
-
-
-class _CholeskyFactor(NamedTuple):
-    r"""A Gaussian of dense covariance :math:`C = L L^\top`.
-
-    Attributes
-    ----------
-    mean
-        The mean, ``(D,)``.
-    cholesky
-        The lower Cholesky factor :math:`L` of the covariance, ``(D, D)``.
-    log_det
-        :math:`\ln\det C`, ``()``.
-    """
-
-    mean: jax.Array
-    cholesky: jax.Array
-    log_det: jax.Array
-
-    @classmethod
-    def from_covariance(cls, mean: jax.Array, covariance: jax.Array) -> Self:
-        """The factor of a symmetric positive definite ``covariance``, ``(D, D)``."""
-        cholesky = jnp.linalg.cholesky(covariance)
-        return cls(mean, cholesky, 2.0 * jnp.sum(jnp.log(jnp.diag(cholesky))))
-
-    def covariance(self) -> jax.Array:
-        r"""The covariance :math:`C = L L^\top`, ``(D, D)``."""
-        return self.cholesky @ self.cholesky.T
-
-    def whiten(self, values: ArrayLike) -> jax.Array:
-        r""":math:`L^{-1} \mathbf x` for ``values`` ``(..., D)``, ``(..., D)``."""
-        values = jnp.asarray(values)
-        flat = jnp.reshape(values, (-1, values.shape[-1]))
-        # One triangular solve with every row as a right-hand side.
-        whitened = solve_triangular(self.cholesky, flat.T, lower=True).T
-        return jnp.reshape(whitened, values.shape)
-
-    def solve(self, values: ArrayLike) -> jax.Array:
-        r""":math:`C^{-1} \mathbf x` for ``values`` ``(..., D)``, ``(..., D)``."""
-        whitened = self.whiten(values)
-        flat = jnp.reshape(whitened, (-1, whitened.shape[-1]))
-        solved = solve_triangular(self.cholesky, flat.T, lower=True, trans="T").T
-        return jnp.reshape(solved, whitened.shape)
-
-
-class _Evaluation(NamedTuple):
-    """A likelihood's prediction and factor at one parameter point."""
-
-    prediction: BackgroundPrediction
-    factor: _Factor
-
-
 def _expected_data(prediction: BackgroundPrediction, network: _Network) -> jax.Array:
     r"""The mean :math:`\gamma_{ab}(f_k) S_h(f_k)` on the counted entries, ``(D,)``."""
     if prediction.spectral_density.shape != (network.num_bins,):
@@ -390,14 +290,6 @@ def _catalog_covariance(
     return 0.5 * (covariance + covariance.T)
 
 
-def _log_density(factor: _Factor, observed: jax.Array) -> jax.Array:
-    """Log density of ``observed``, ``(..., D)``, under ``factor``: ``(...)``."""
-    whitened = factor.whiten(observed - factor.mean)
-    chi_squared = jnp.sum(whitened * whitened, axis=-1)
-    size = factor.mean.shape[0]
-    return -0.5 * (chi_squared + factor.log_det + size * _LOG_TWO_PI)
-
-
 def _resolve(
     network: Network,
     frequencies: np.ndarray,
@@ -419,61 +311,36 @@ def _resolve(
     )
 
 
-def _compressed(
-    network: _Network, observed: Mapping[PairName, ArrayLike] | None
-) -> jax.Array | None:
-    """Pair-keyed observations on the network's counted entries, ``(..., D)``."""
-    return None if observed is None else network.compress(network.stack(observed))
-
-
-class GaussianLikelihood(Protocol):
-    """What the grid and the amplitude statistic need of a Gaussian likelihood."""
-
-    def mean(self, params: Mapping[str, ArrayLike]) -> jax.Array:
-        """The expected data at ``params``, ``(D,)``."""
-        ...
-
-    def covariance(self, params: Mapping[str, ArrayLike]) -> jax.Array:
-        """The total covariance at ``params``, ``(D, D)``."""
-        ...
-
-    def solve(self, x: ArrayLike, params: Mapping[str, ArrayLike]) -> jax.Array:
-        r"""The solution of :math:`C\mathbf a = \mathbf x` at ``params``, ``(..., D)``."""
-        ...
-
-    def log_likelihood(
-        self, params: Mapping[str, ArrayLike]
-    ) -> tuple[jax.Array, Mapping[str, jax.Array]]:
-        """``(log L, extras)`` at ``params``."""
-        ...
-
-
-class _GaussianLikelihood[M: BackgroundModel](ABC):
-    """The parts the Gaussian likelihoods share; subclasses factorize.
+class _GaussianExperiment[M: BackgroundModel, L: dist.Distribution]:
+    """The parts the Gaussian experiments share; subclasses build the law.
 
     Attributes
     ----------
-    model
-        The background model.
-    observed
-        Observed cross powers on the counted entries, ``(..., D)``, or ``None``.
+    background
+        The background model with its moment request bound, called as
+        ``background(params)``.
     """
 
-    #: Whether the model is asked for the moments of the shot noise.
-    _shot_noise: ClassVar[bool]
+    #: Whether the background is asked for the intensity second moment.
+    _second_moment: ClassVar[bool]
 
-    model: M
-    observed: jax.Array | None
+    background: _PreparedBackground[M]
     _network: _Network
 
-    def _assign(self, model: M, network: _Network, observed: jax.Array | None) -> None:
-        self.model = model
+    def _assign(
+        self, background: M | _PreparedBackground[M], network: _Network
+    ) -> None:
+        if not isinstance(background, _PreparedBackground):
+            background = _prepare_background(
+                background, second_moment=self._second_moment
+            )
+        self.background = background
         self._network = network
-        self.observed = observed
 
-    @abstractmethod
-    def _factorize(self, prediction: BackgroundPrediction) -> _Factor:
-        """The factorized Gaussian of ``prediction`` on the counted entries."""
+    @property
+    def frequencies(self) -> jax.Array:
+        """The observed frequency grid in Hz, ``(F,)``."""
+        return self.background.frequencies
 
     @property
     def pairs(self) -> tuple[PairName, ...]:
@@ -484,184 +351,130 @@ class _GaussianLikelihood[M: BackgroundModel](ABC):
     def mask(self) -> np.ndarray:
         """The counted entries, boolean ``(P, F)``.
 
-        The user mask without the entries of infinite detector noise. The
-        compressed data axis is ``stack_pairs(values, pairs)[..., mask]``,
-        pair-major.
+        The user mask without the entries of infinite detector noise.
         """
         return self._network.mask
 
-    def mean(self, params: Mapping[str, ArrayLike]) -> jax.Array:
-        r"""The expected data :math:`\gamma_{ab}(f_k) S_h(f_k)` at ``params``, ``(D,)``.
+    def pack(self, data: Mapping[PairName, ArrayLike]) -> jax.Array:
+        """Stack pair-keyed ``(..., F)`` arrays on the counted entries, ``(..., D)``.
+
+        Parameters
+        ----------
+        data
+            One array per pair, sharing leading axes.
+        """
+        return self._network.compress(self._network.stack(data))
+
+    def unpack(self, vector: ArrayLike) -> dict[PairName, jax.Array]:
+        """Pair-keyed ``(..., F)`` arrays of ``vector``, ``(..., D)``, with ``NaN`` in masked bins.
+
+        Parameters
+        ----------
+        vector
+            Values on the counted entries.
+        """
+        return self._network.expand(vector)
+
+    def distribution(self, prediction: BackgroundPrediction) -> L:
+        """The law of one cross-power vector given an existing ``prediction``."""
+        raise NotImplementedError
+
+    def __call__(self, params: Mapping[str, ArrayLike]) -> L:
+        """The law of one cross-power vector, ``(D,)``, at ``params``.
+
+        Exactly ``experiment.distribution(experiment.background(params))``.
 
         Parameters
         ----------
         params
             Model parameter values.
         """
-        return _expected_data(self.model(params, second_moment=False), self._network)
-
-    def covariance(self, params: Mapping[str, ArrayLike]) -> jax.Array:
-        r"""The total covariance :math:`C` at ``params``, ``(D, D)``; needs no data.
-
-        Parameters
-        ----------
-        params
-            Model parameter values.
-        """
-        return self._evaluate(params).factor.covariance()
-
-    def solve(self, x: ArrayLike, params: Mapping[str, ArrayLike]) -> jax.Array:
-        r"""The solution :math:`\mathbf a = C^{-1}\mathbf x` of :math:`C\mathbf a = \mathbf x`, ``(..., D)``.
-
-        Uses the factor of the covariance at ``params``; the inverse is never
-        formed. Leading axes of ``x`` are solved together.
-
-        Parameters
-        ----------
-        x
-            Vectors on the counted entries, ``(..., D)``, in the order of
-            :meth:`mean`.
-        params
-            Model parameter values.
-        """
-        return self._evaluate(params).factor.solve(x)
-
-    def _evaluate(self, params: Mapping[str, ArrayLike]) -> _Evaluation:
-        """The prediction and the factorized covariance at ``params``."""
-        prediction = self.model(params, second_moment=self._shot_noise)
-        return _Evaluation(prediction, self._factorize(prediction))
-
-    def log_likelihood(
-        self, params: Mapping[str, ArrayLike]
-    ) -> tuple[jax.Array, Mapping[str, jax.Array]]:
-        """``(log L, extras)`` at ``params``, ``log L`` shaped as ``observed[..., 0]``.
-
-        Parameters
-        ----------
-        params
-            Model parameter values.
-
-        Raises
-        ------
-        ValueError
-            If the likelihood holds no data.
-        """
-        if self.observed is None:
-            raise ValueError("the likelihood was built without observed data")
-        prediction, factor = self._evaluate(params)
-        return _log_density(factor, self.observed), prediction.diagnostics
-
-    def __call__(
-        self, params: Mapping[str, ArrayLike]
-    ) -> tuple[jax.Array, Mapping[str, jax.Array]]:
-        return self.log_likelihood(params)
+        return self.distribution(self.background(params))
 
 
 @jax.tree_util.register_pytree_node_class
-class DiagonalGaussianLikelihood[M: BackgroundModel](_GaussianLikelihood[M]):
-    r"""The Gaussian likelihood of one network's cross powers, detector noise alone.
+class DiagonalGaussianExperiment[M: BackgroundModel](
+    _GaussianExperiment[M, dist.Independent]
+):
+    r"""One network's cross powers with detector noise alone.
 
-    The limit of :class:`DenseGaussianLikelihood` without shot noise: the
-    covariance is the diagonal :math:`\sigma_{ab,k}^2`.
+    The limit of :class:`DenseGaussianExperiment` without shot noise: the
+    covariance is the diagonal :math:`\sigma_{ab,k}^2`, and the law is
+    ``Normal(mean, scale).to_event(1)``.
 
-    A pytree: the model, the network's arrays and the data are traced, so one
-    compilation serves every model, network and data set of the same
-    structure and shapes. Building one is done once outside JAX
-    transformations.
+    A pytree: the background, the network's arrays are traced, so one
+    compilation serves every model and network of the same structure and
+    shapes. Building one is done once outside JAX transformations.
 
     Parameters
     ----------
-    model
-        The background model, on ``frequencies``.
+    background
+        The background model, on the observed frequency grid.
     network
         Detectors keyed by name.
-    frequencies
-        Frequency grid in Hz, ``(F,)``.
     observation_time
-        Observation time :math:`T` in years.
-    observed
-        Observed cross powers keyed by the sorted detector-name pair
-        (:func:`~astrogwb.detector.network_pairs`), each ``(..., F)``; leading
-        axes are independent realizations. ``None`` builds a likelihood for
-        diagnostics only.
+        Observation time :math:`T` in Julian years.
     mask
         Boolean ``(F,)`` per sorted pair, of the entries to count; entries
         with infinite detector noise are never counted.
-
-    Attributes
-    ----------
-    model
-        The background model.
-    observed
-        Observed cross powers on the counted entries, ``(..., D)``, or ``None``.
     """
 
-    _shot_noise: ClassVar[bool] = False
+    _second_moment: ClassVar[bool] = False
 
     def __init__(
         self,
-        model: M,
+        background: M,
         network: Network,
         *,
-        frequencies: ArrayLike,
         observation_time: float,
-        observed: Mapping[PairName, ArrayLike] | None = None,
         mask: Mapping[PairName, ArrayLike] | None = None,
     ) -> None:
-        frequencies = np.asarray(frequencies, dtype=float)
-        resolved = _resolve(network, frequencies, observation_time, mask)
-        self._assign(model, resolved, _compressed(resolved, observed))
+        frequencies = np.asarray(background.frequencies, dtype=float)
+        self._assign(background, _resolve(network, frequencies, observation_time, mask))
 
     @classmethod
-    def _from_network(
-        cls, model: M, network: _Network, observed: jax.Array | None
-    ) -> DiagonalGaussianLikelihood[M]:
-        """A likelihood on a prebuilt network, with data already on its entries."""
-        likelihood = object.__new__(cls)
-        likelihood._assign(model, network, observed)
-        return likelihood
+    def _from_network(cls, background: M, network: _Network) -> Self:
+        """An experiment on a prebuilt network."""
+        experiment = object.__new__(cls)
+        experiment._assign(background, network)
+        return experiment
 
     def tree_flatten(self) -> tuple[tuple[Any, ...], None]:
-        return (self.model, self._network, self.observed), None
+        return (self.background, self._network), None
 
     @classmethod
-    def tree_unflatten(
-        cls, _aux: None, children: tuple[Any, ...]
-    ) -> DiagonalGaussianLikelihood[M]:
+    def tree_unflatten(cls, _aux: None, children: tuple[Any, ...]) -> Self:
         # Rebuilt without __init__: tracing must not reload the network.
         return cls._from_network(*children)
 
-    def _factorize(self, prediction: BackgroundPrediction) -> _DiagonalFactor:
-        return _DiagonalFactor(
-            _expected_data(prediction, self._network), self._network.scale
-        )
+    def distribution(self, prediction: BackgroundPrediction) -> dist.Independent:
+        mean = _expected_data(prediction, self._network)
+        return dist.Normal(mean, self._network.scale).to_event(1)
 
 
 @jax.tree_util.register_pytree_node_class
-class DenseGaussianLikelihood[M: BackgroundModel](_GaussianLikelihood[M]):
-    """The dense Gaussian likelihood of one network's cross powers, with shot noise.
+class DenseGaussianExperiment[M: BackgroundModel](
+    _GaussianExperiment[M, dist.MultivariateNormal]
+):
+    r"""One network's cross powers with the full shot-noise covariance.
 
-    A pytree: the model, the network's arrays, the generalized ORFs and the
-    data are traced, so one compilation serves every model, network and data
-    set of the same structure and shapes. Building one is the expensive
-    part, done once outside JAX transformations.
+    The law is ``MultivariateNormal(mean, scale_tril=L)``, with one Cholesky
+    factor per parameter point that scores every observation.
+
+    A pytree: the background, the network's arrays and the generalized ORFs
+    are traced, so one compilation serves every model and network of the same
+    structure and shapes. Building one is the expensive part, done once
+    outside JAX transformations.
 
     Parameters
     ----------
-    model
-        The background model, on ``frequencies``; it must predict the
-        intensity second moment.
+    background
+        The background model, on the observed frequency grid; it must predict
+        the intensity second moment.
     network
         Detectors keyed by name.
-    frequencies
-        Frequency grid in Hz, ``(F,)``.
     observation_time
-        Observation time :math:`T` in years.
-    observed
-        Observed cross powers keyed by the sorted detector-name pair
-        (:func:`~astrogwb.detector.network_pairs`), each ``(..., F)``; leading
-        axes are independent realizations. ``None`` builds a likelihood for
-        diagnostics only.
+        Observation time :math:`T` in Julian years.
     mask
         Boolean ``(F,)`` per sorted pair, of the entries to count; entries
         with infinite detector noise are never counted.
@@ -673,17 +486,10 @@ class DenseGaussianLikelihood[M: BackgroundModel](_GaussianLikelihood[M]):
     generalized_orfs
         Precomputed generalized ORFs, as returned by
         :func:`~astrogwb.detector.generalized_overlap_reduction_function` for
-        this network's detectors and ``frequencies`` (each ``(P, F, P, F)``,
+        this network's detectors and the frequency grid (each ``(P, F, P, F)``,
         unmasked, not rescaled), which spare the sky draws; one set serves any
-        mask, model or data. Those the quadrupole does not weight are
-        dropped. Mutually exclusive with ``key`` and ``num_draws``.
-
-    Attributes
-    ----------
-    model
-        The background model.
-    observed
-        Observed cross powers on the counted entries, ``(..., D)``, or ``None``.
+        mask or model. Those the quadrupole does not weight are dropped.
+        Mutually exclusive with ``key`` and ``num_draws``.
 
     Raises
     ------
@@ -693,24 +499,22 @@ class DenseGaussianLikelihood[M: BackgroundModel](_GaussianLikelihood[M]):
         and frequency grid.
     """
 
-    _shot_noise: ClassVar[bool] = True
+    _second_moment: ClassVar[bool] = True
 
     _orfs: dict[StokesPair, jax.Array]
 
     def __init__(
         self,
-        model: M,
+        background: M,
         network: Network,
         *,
-        frequencies: ArrayLike,
         observation_time: float,
-        observed: Mapping[PairName, ArrayLike] | None = None,
         mask: Mapping[PairName, ArrayLike] | None = None,
         key: jax.Array | None = None,
         num_draws: int | None = None,
         generalized_orfs: Mapping[StokesPair, ArrayLike] | None = None,
     ) -> None:
-        frequencies = np.asarray(frequencies, dtype=float)
+        frequencies = np.asarray(background.frequencies, dtype=float)
         resolved = _resolve(network, frequencies, observation_time, mask)
         if generalized_orfs is None:
             generalized_orfs = generalized_overlap_reduction_function(
@@ -730,51 +534,41 @@ class DenseGaussianLikelihood[M: BackgroundModel](_GaussianLikelihood[M]):
             (len(resolved.pairs), resolved.num_bins) * 2,
         )
         self._assign_orfs(
-            model,
+            background,
             resolved,
-            _compressed(resolved, observed),
             {pair: resolved.restrict(values) for pair, values in scaled.items()},
         )
 
     def _assign_orfs(
         self,
-        model: M,
+        background: M | _PreparedBackground[M],
         network: _Network,
-        observed: jax.Array | None,
         orfs: dict[StokesPair, jax.Array],
     ) -> None:
-        self._assign(model, network, observed)
+        self._assign(background, network)
         self._orfs = orfs
 
     @classmethod
     def _from_network(
-        cls,
-        model: M,
-        network: _Network,
-        observed: jax.Array | None,
-        orfs: Mapping[StokesPair, jax.Array],
-    ) -> DenseGaussianLikelihood[M]:
-        """A likelihood on a prebuilt network, with data and ORFs on its entries.
+        cls, background: M, network: _Network, orfs: Mapping[StokesPair, jax.Array]
+    ) -> Self:
+        """An experiment on a prebuilt network, with ORFs on its counted entries.
 
         ``orfs`` are in the units of the per-pair data, each ``(D, D)``; those
         the quadrupole does not weight are dropped.
         """
-        likelihood = object.__new__(cls)
-        likelihood._assign_orfs(model, network, observed, _weighted_orfs(orfs))
-        return likelihood
+        experiment = object.__new__(cls)
+        experiment._assign_orfs(background, network, _weighted_orfs(orfs))
+        return experiment
 
     def tree_flatten(self) -> tuple[tuple[Any, ...], None]:
-        return (self.model, self._network, self.observed, self._orfs), None
+        return (self.background, self._network, self._orfs), None
 
     @classmethod
-    def tree_unflatten(
-        cls, _aux: None, children: tuple[Any, ...]
-    ) -> DenseGaussianLikelihood[M]:
+    def tree_unflatten(cls, _aux: None, children: tuple[Any, ...]) -> Self:
         # Rebuilt without __init__: tracing must not reload the network or
         # redraw the generalized ORFs.
-        likelihood = object.__new__(cls)
-        likelihood._assign_orfs(*children)
-        return likelihood
+        return cls._from_network(*children)
 
     @property
     def masked_generalized_orfs(self) -> Mapping[StokesPair, jax.Array]:
@@ -791,9 +585,9 @@ class DenseGaussianLikelihood[M: BackgroundModel](_GaussianLikelihood[M]):
         return _stokes_sum(self._orfs)
 
     def covariance_components(
-        self, params: Mapping[str, ArrayLike]
+        self, prediction: BackgroundPrediction
     ) -> dict[str, jax.Array]:
-        r"""The terms of the covariance at ``params``, each ``(D, D)``.
+        r"""The terms of the covariance of ``prediction``, each ``(D, D)``.
 
         .. math::
 
@@ -814,15 +608,14 @@ class DenseGaussianLikelihood[M: BackgroundModel](_GaussianLikelihood[M]):
 
         Parameters
         ----------
-        params
-            Model parameter values.
+        prediction
+            A prediction of the experiment's background, with its second moment.
 
         Raises
         ------
         ValueError
-            If the model does not predict its merger rate.
+            If the prediction has no merger rate or no second moment.
         """
-        prediction = self.model(params, second_moment=True)
         if prediction.total_merger_rate is None:
             raise ValueError(
                 "the count term needs the model to predict its merger rate"
@@ -844,9 +637,9 @@ class DenseGaussianLikelihood[M: BackgroundModel](_GaussianLikelihood[M]):
             "circular": term(_CIRCULAR_PAIRS),
         }
 
-    def _factorize(self, prediction: BackgroundPrediction) -> _CholeskyFactor:
+    def distribution(self, prediction: BackgroundPrediction) -> dist.MultivariateNormal:
         mean = _expected_data(prediction, self._network)
         covariance = _catalog_covariance(
             prediction, self._network, self.connected_overlap
         ) + jnp.diag(self._network.scale**2)
-        return _CholeskyFactor.from_covariance(mean, covariance)
+        return dist.MultivariateNormal(mean, scale_tril=jnp.linalg.cholesky(covariance))

@@ -132,6 +132,7 @@ class CatalogModel:
     _proposal_log_prob: jax.Array
     _log_reference_frequencies: jax.Array
     _query_log_frequencies: jax.Array
+    _frequencies: jax.Array
     _amplitude: jax.Array
     _redshift: jax.Array
     _redshift_weights: jax.Array
@@ -379,7 +380,7 @@ class CatalogModel:
     @property
     def frequencies(self) -> jax.Array:
         """The observed frequency grid in Hz, ``(F,)``."""
-        return jnp.exp(self._query_log_frequencies)
+        return self._frequencies
 
     def __call__(
         self, params: Mapping[str, ArrayLike], *, second_moment: bool = False
@@ -420,6 +421,7 @@ jax.tree_util.register_dataclass(
         "_proposal_log_prob",
         "_log_reference_frequencies",
         "_query_log_frequencies",
+        "_frequencies",
         "_amplitude",
         "_redshift",
         "_redshift_weights",

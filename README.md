@@ -34,7 +34,7 @@ from astrogwb.background.simulation import simulate_background
 from astrogwb.constants import SECONDS_PER_YEAR
 from astrogwb.detector import load_detector, network_pairs
 from astrogwb.distributions.redshift import RedshiftDistribution
-from astrogwb.inference import DenseGaussianLikelihood, DiagonalGaussianLikelihood
+from astrogwb.inference import DenseGaussianExperiment, DiagonalGaussianExperiment
 from astrogwb.populations import coba
 from astrogwb.rates import madau_dickinson_rate
 from astrogwb.utils.numpyro import sample_and_logprob
@@ -128,23 +128,24 @@ model = CatalogModel.from_catalog(
 strain_spectral_density = model.spectral_density(params)  # One value per frequency.
 ```
 
-Evaluate the observation with `DiagonalGaussianLikelihood` for detector noise
-alone and `DenseGaussianLikelihood` to include shot noise. Both take the
-observation time in years.
+Score the observation with `DiagonalGaussianExperiment` for detector noise
+alone and `DenseGaussianExperiment` to include shot noise. Both take the
+observation time in Julian years. Calling an experiment at `params` returns a
+NumPyro distribution over one packed cross-power vector, and `pack` stacks the
+pair-keyed data into that layout.
 
 ```python
 observation_time = num_segments * segment_duration / SECONDS_PER_YEAR
-detector_noise = DiagonalGaussianLikelihood(
-    model, network, frequencies=draw.frequencies,
-    observation_time=observation_time, observed=observed,
+detector_noise = DiagonalGaussianExperiment(
+    model, network, observation_time=observation_time
 )
-with_shot_noise = DenseGaussianLikelihood(
-    model, network, frequencies=draw.frequencies,
-    observation_time=observation_time, observed=observed,
+with_shot_noise = DenseGaussianExperiment(
+    model, network, observation_time=observation_time,
     key=overlap_key, num_draws=256,
 )
-print("Detector noise:", detector_noise.log_likelihood(params)[0])
-print("With shot noise:", with_shot_noise.log_likelihood(params)[0])
+data = detector_noise.pack(observed)
+print("Detector noise:", detector_noise(params).log_prob(data))
+print("With shot noise:", with_shot_noise(params).log_prob(data))
 ```
 
 See the [documentation](https://astrogwb.readthedocs.io/en/latest/) for the
