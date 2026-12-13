@@ -5,6 +5,7 @@ from astrogwb.background.analytic import (
     PopulationFunction,
     inspiral_spectral_density,
 )
+from astrogwb.background.model import BackgroundModel, BackgroundPrediction
 from astrogwb.background.snr import (
     spectral_snr,
     spectral_snr_squared,
@@ -19,6 +20,8 @@ from astrogwb.background.spectral import (
 )
 
 __all__ = [
+    "BackgroundModel",
+    "BackgroundPrediction",
     "JointMassFunction",
     "PopulationFunction",
     "characteristic_noise",
