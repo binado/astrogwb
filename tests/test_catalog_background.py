@@ -311,3 +311,28 @@ def test_projected_cumulants_match_a_direct_per_source_calculation(
     )
 
     assert_close(result, expected)
+
+
+def test_second_moment_converges_with_few_nodes_for_a_window_near_zero(
+    generator,
+) -> None:
+    samples = draw_bns_sources(POPULATION_PARAMS, jax.random.key(3), 48)
+    catalog = bns_reference_catalog(
+        generator, samples, POPULATION_PARAMS, reference_redshift=0.01
+    )
+
+    def moment(num_nodes: int) -> np.ndarray:
+        background = build_reference_spectrum(
+            catalog,
+            frequencies=np.asarray(catalog.frequencies)[1::2],
+            num_redshift_nodes=num_nodes,
+            minimum_redshift=0.01,
+            maximum_redshift=20.0,
+        )
+        result = background(PARAMS, second_moment=True).intensity_second_moment
+        assert result is not None
+        return np.asarray(result)
+
+    coarse, fine = moment(32), moment(512)
+
+    assert_close(coarse, fine, rtol=1e-2, atol=1e-3 * float(np.max(np.abs(fine))))

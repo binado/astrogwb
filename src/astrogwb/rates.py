@@ -114,7 +114,11 @@ def madau_dickinson(redshift: ArrayLike, params: Mapping[str, ArrayLike]) -> jax
 
 @dataclass(frozen=True)
 class GaussLegendre:
-    """Gauss-Legendre quadrature over a redshift interval.
+    r"""Gauss-Legendre quadrature over a redshift interval, in the scale factor.
+
+    The rule is Gauss-Legendre in :math:`a = 1/(1+z)`, so that
+    :math:`\int f(z)\,dz = \int f(z(a))\,a^{-2}\,da`. Nodes thus crowd toward
+    low redshift, where a window starting near zero has most of its structure.
 
     Parameters
     ----------
@@ -130,9 +134,12 @@ class GaussLegendre:
 
     def nodes_and_weights(self) -> tuple[jax.Array, jax.Array]:
         """Nodes and weights of the rule, both of shape ``(num_nodes,)``."""
-        return gauss_legendre_nodes_weights(
-            self.minimum_redshift, self.maximum_redshift, self.num_nodes
+        scale, weights = gauss_legendre_nodes_weights(
+            1.0 / (1.0 + jnp.asarray(self.maximum_redshift)),
+            1.0 / (1.0 + jnp.asarray(self.minimum_redshift)),
+            self.num_nodes,
         )
+        return 1.0 / scale - 1.0, weights / scale**2
 
 
 jax.tree_util.register_dataclass(

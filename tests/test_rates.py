@@ -46,9 +46,11 @@ def test_flat_lcdm_volume_is_the_kernel() -> None:
     )
 
 
-def test_gauss_legendre_integrates_a_polynomial_exactly() -> None:
+def test_gauss_legendre_integrates_a_polynomial_in_the_scale_factor_exactly() -> None:
     nodes, weights = GaussLegendre(5, 1.0, 3.0).nodes_and_weights()
-    assert_close(jnp.sum(weights * nodes**3), (3.0**4 - 1.0) / 4.0)
+    # (1 + z)^-5 is a degree-3 polynomial in a = 1 / (1 + z) after dz = da / a^2.
+    exact = (2.0**-4 - 4.0**-4) / 4.0
+    assert_close(jnp.sum(weights * (1.0 + nodes) ** -5), exact)
 
 
 def test_redshift_law_integrates_to_one_and_matches_the_total_rate() -> None:
