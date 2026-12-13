@@ -37,8 +37,8 @@ from reference_population import reference_merger_rate_distance_and_logprob
 from tolerances import assert_close
 
 from astrogwb.cosmology import log_gw_em_ratio
-from astrogwb.populations import SourceModel, coba
-from astrogwb.utils.numpyro import sample_and_logprob
+from astrogwb.populations import Population, coba
+from astrogwb.populations._handlers import sample_and_logprob
 
 #: The deterministic output governing waveform amplitude.
 LUMINOSITY_DISTANCE_SITE = "luminosity_distance"
@@ -137,8 +137,8 @@ GAUSSIAN_PARAMS: dict[str, float] = {
 MASS_SITES = ("source_frame_mass_1", "source_frame_mass_2")
 
 
-def _gaussian_source_model(params: Mapping[str, ArrayLike]) -> SourceModel:
-    return coba.source_model(params, mass_model="gaussian")
+def _gaussian_source_model(params: Mapping[str, ArrayLike]) -> Population:
+    return coba.bns(params, mass_model="gaussian")
 
 
 def _gaussian_population() -> MockPopulation:

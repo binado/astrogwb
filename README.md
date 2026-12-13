@@ -37,7 +37,6 @@ from astrogwb.distributions.redshift import RedshiftDistribution
 from astrogwb.inference import DenseGaussianLikelihood, DiagonalGaussianLikelihood
 from astrogwb.populations import coba
 from astrogwb.rates import madau_dickinson_rate
-from astrogwb.utils.numpyro import sample_and_logprob
 from astrogwb.waveform import WaveformConfig, waveform_generator
 
 params = {
@@ -46,7 +45,6 @@ params = {
     "minimum_mass": 1.0, "mass_width": 1.5,
 }
 z_min, z_max = 0.01, 2.0
-mass_sites = ("source_frame_mass_1", "source_frame_mass_2")
 
 def merger_rate(z, p):
     return madau_dickinson_rate(
@@ -56,19 +54,16 @@ def merger_rate(z, p):
 intrinsic_key, redshift_key, draw_key, overlap_key = jax.random.split(
     jax.random.key(42), 4
 )
-samples, proposal_log_prob = sample_and_logprob(
-    coba.source_model(params, mass_model="uniform"),
-    intrinsic_key,
-    num_samples=1024,
-    density_sites=mass_sites,
-)
+population = coba.bns(params, mass_model="uniform")
+samples, proposal_log_prob = population.sample_and_log_prob(intrinsic_key, 1024)
+intrinsic_sites = tuple(samples)
 redshifts = RedshiftDistribution(
     params=params,
     source_frame_distribution=merger_rate,
     minimum_redshift=z_min,
     maximum_redshift=z_max,
 )
-shape = (len(samples[mass_sites[0]]),)
+shape = (1024,)
 z = redshifts.sample(redshift_key, shape)
 rng = np.random.default_rng(42)
 sources = {
@@ -78,6 +73,7 @@ sources = {
     "right_ascension": rng.uniform(0, 2 * np.pi, shape),
     "declination": np.arcsin(rng.uniform(-1, 1, shape)),
     "polarization_angle": rng.uniform(0, np.pi, shape),
+    "inclination": np.arccos(rng.uniform(-1, 1, shape)),
 }
 ```
 
@@ -111,7 +107,7 @@ reference_waveform = waveform.model_copy(update={"maximum_frequency": 100.0})
 catalog = ReferenceCatalog.from_samples(
     waveform_generator(reference_waveform),
     samples,
-    intrinsic_sites=mass_sites,
+    intrinsic_sites=intrinsic_sites,
     proposal_log_prob=proposal_log_prob,
     reference_redshift=z_min,
     parameters=params,

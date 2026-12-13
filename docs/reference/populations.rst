@@ -33,9 +33,9 @@ Population models
    :nosignatures:
 
    ~populations.Parameters
-   ~populations.PopulationModel
-   ~populations.SourceModel
-   ~populations.coba.source_model
+   ~populations.population
+   ~populations.Population
+   ~populations.coba.bns
    ~populations.mass.gaussian_mass_pair.gaussian_mass_pair_model
    ~populations.mass.uniform_mass_pair.uniform_mass_pair_model
 

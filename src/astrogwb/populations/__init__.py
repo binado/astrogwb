@@ -1,15 +1,15 @@
 """Intrinsic source populations declared as NumPyro models.
 
-A population's source model draws a catalog
-(:func:`~astrogwb.utils.numpyro.sample_sources_qmc` or
-:func:`~astrogwb.utils.numpyro.sample_and_logprob`), and conditioning those
-draws back into it with :func:`~astrogwb.utils.numpyro.sample_and_logprob`
-recovers the per-sample source density the importance weights divide by.
-:mod:`astrogwb.populations.coba` is the BNS model. Callers supply the
-redshift distribution and merger rate (:mod:`astrogwb.rates`).
+:func:`population` decorates a NumPyro generative function; calling the
+decorated function binds parameters to a :class:`Population`, which draws
+sources (:meth:`~Population.sample`, :meth:`~Population.sample_qmc`) and scores
+them (:meth:`~Population.log_prob`), the density importance weights divide by.
+:mod:`astrogwb.populations.coba` is the BNS model. Callers supply the redshift
+distribution and merger rate (:mod:`astrogwb.rates`).
 """
 
 from astrogwb.populations import coba
-from astrogwb.populations._types import Parameters, PopulationModel, SourceModel
+from astrogwb.populations._types import Parameters
+from astrogwb.populations.model import Population, population
 
-__all__ = ["Parameters", "PopulationModel", "SourceModel", "coba"]
+__all__ = ["Parameters", "Population", "coba", "population"]
