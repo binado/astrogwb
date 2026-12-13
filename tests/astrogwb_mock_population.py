@@ -157,7 +157,7 @@ def derived_columns(
 
 
 #: Hyperparameters the mock injection is drawn at and built at.
-#: ``local_merger_rate`` is in Gpc^-3 yr^-1; the rest feed the Madau-Dickinson
+#: ``R0`` is in Gpc^-3 yr^-1; the rest feed the Madau-Dickinson
 #: rate shape and the flat-LambdaCDM cosmology. ``xi_0 = 1`` reduces modified
 #: propagation exactly to GR, so a catalog drawn without ``xi_0`` is its own
 #: proposal against a target evaluated with it.
@@ -169,7 +169,7 @@ FIDUCIALS: dict[str, float] = {
     "gamma": 1.42,
     "kappa": 4.62,
     "z_peak": 1.84,
-    "local_merger_rate": 770.0,
+    "R0": 770.0,
     "minimum_mass": 1.0,
     "mass_width": 1.5,
 }
@@ -206,14 +206,14 @@ def make_redshift_grid(n_grid: int = N_GRID) -> jax.Array:
 def mock_merger_rate(redshift: ArrayLike, params: Mapping[str, ArrayLike]) -> jax.Array:
     """The Madau-Dickinson rate in ``Gpc^-3 yr^-1`` at ``params``.
 
-    Dimensionless shape when ``local_merger_rate`` is absent.
+    Dimensionless shape when ``R0`` is absent.
     """
     return madau_dickinson_rate(
         redshift,
         params["gamma"],
         params["kappa"],
         params["z_peak"],
-        params.get("local_merger_rate", 1.0),
+        params.get("R0", 1.0),
     )
 
 

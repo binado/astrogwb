@@ -44,7 +44,7 @@ def _source_frame_merger_rate(redshift: jax.Array, hyperparameters) -> jax.Array
         hyperparameters["gamma"],
         hyperparameters["kappa"],
         hyperparameters["z_peak"],
-        hyperparameters["local_merger_rate"],
+        hyperparameters["R0"],
     )
 
 

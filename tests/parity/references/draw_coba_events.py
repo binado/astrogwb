@@ -54,7 +54,7 @@ HYPERPARAMETERS: dict[str, float] = {
     "gamma": 1.42,
     "kappa": 4.62,
     "z_peak": 1.84,
-    "local_merger_rate": 770.0,
+    "R0": 770.0,
     "minimum_mass": 1.0,
     "mass_width": 1.5,
 }
@@ -73,7 +73,7 @@ def merger_rate(redshift: ArrayLike, parameters: Mapping[str, ArrayLike]) -> jax
         parameters["gamma"],
         parameters["kappa"],
         parameters["z_peak"],
-        parameters["local_merger_rate"],
+        parameters["R0"],
     )
 
 
