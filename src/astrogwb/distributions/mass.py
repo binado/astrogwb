@@ -7,7 +7,7 @@ secondary it gives the joint ``2\,\mathcal{N}(m_1)\,\mathcal{N}(m_2)`` on
 i.i.d. uniforms, paired with a ``Uniform(low, m1)`` secondary.
 
 Both have a closed-form inverse CDF, so a population built from them can be
-drawn through :class:`~astrogwb.utils.numpyro.InverseCDF` on quasi-random
+drawn with :meth:`~astrogwb.populations.Population.sample_qmc` on quasi-random
 points.
 """
 

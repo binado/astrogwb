@@ -17,7 +17,7 @@ from numpyro import handlers
 from numpyro.infer.util import compute_log_probs, log_density
 from tolerances import assert_close
 
-from astrogwb.utils.numpyro import (
+from astrogwb.populations._handlers import (
     sample_and_logprob,
     sample_sources_qmc,
 )

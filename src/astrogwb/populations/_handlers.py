@@ -1,4 +1,6 @@
-"""NumPyro handlers and batched sampling utilities shared across the package."""
+"""NumPyro handlers behind :class:`~astrogwb.populations.Population`.
+
+These are internal: draw and score sources through a bound population."""
 
 from __future__ import annotations
 
@@ -18,8 +20,8 @@ from scipy.stats import qmc
 __all__ = [
     "InverseCDF",
     "Sampling",
+    "icdf_columns",
     "sample_and_logprob",
-    "sample_model",
     "sample_sources_qmc",
 ]
 
@@ -114,7 +116,7 @@ def _num_samples(columns: Mapping[str, ArrayLike]) -> int:
 
 
 def _outputs_and_logprob(
-    trace: Mapping[str, Any], num_samples: int, density_sites: Sequence[str]
+    trace: Mapping[str, Any], num_samples: int, density_sites: Sequence[str] | None
 ) -> tuple[dict[str, jax.Array], jax.Array]:
     outputs = {
         name: jnp.broadcast_to(jnp.asarray(site["value"]), (num_samples,))
@@ -122,6 +124,13 @@ def _outputs_and_logprob(
         if site["type"] in {"sample", "deterministic"}
         and not site.get("infer", {}).get("is_auxiliary", False)
     }
+    if density_sites is None:
+        density_sites = [
+            name
+            for name, site in trace.items()
+            if site["type"] == "sample"
+            and not site.get("infer", {}).get("is_auxiliary", False)
+        ]
     log_probs = {}
     for name in density_sites:
         if name not in trace or trace[name]["type"] != "sample":
@@ -147,15 +156,14 @@ def sample_and_logprob(
     *,
     num_samples: int | None = None,
     values: Mapping[str, ArrayLike] | None = None,
-    density_sites: Sequence[str],
+    density_sites: Sequence[str] | None = None,
 ) -> tuple[dict[str, jax.Array], jax.Array]:
     """Collect sample columns and selected log density from one isolated trace.
 
     Sample and deterministic sites define the output columns; auxiliary sites
     such as factors are excluded. The model's return value is ignored.
     Deterministic columns supplied in ``values`` are recomputed. All outputs
-    and the summed log density have shape ``(num_samples,)``. An empty density
-    selection gives zeros. The model must support this batch shape.
+    and the summed log density have shape ``(num_samples,)``. The model must support this batch shape.
 
     Parameters
     ----------
@@ -171,7 +179,8 @@ def sample_and_logprob(
         Columns of shape ``(N,)`` to condition on. Partial conditioning is
         allowed when a key is supplied.
     density_sites
-        Sample sites whose log probabilities are summed.
+        Sample sites whose log probabilities are summed. By default, every
+        non-auxiliary sample site; an empty sequence gives zeros.
 
     Raises
     ------
@@ -218,7 +227,7 @@ def sample_sources_qmc(
 
     The quasi-random counterpart of :func:`sample_and_logprob`: ``key`` seeds an
     Owen scrambling of a Sobol sequence with one dimension per free sample
-    site, driven through :class:`~astrogwb.utils.numpyro.InverseCDF`, whose
+    site, driven through :class:`~astrogwb.populations._handlers.InverseCDF`, whose
     contracts the model must meet.
 
     Parameters
@@ -253,40 +262,28 @@ def sample_sources_qmc(
     scramble = int(jax.random.randint(key, (), 0, jnp.iinfo(jnp.int32).max))
     points = qmc.Sobol(len(free), scramble=True, seed=scramble).random_base2(exponent)
 
+    return icdf_columns(model, points)
+
+
+def icdf_columns(model: Callable[[], None], points: ArrayLike) -> dict[str, jax.Array]:
+    """Run ``model`` on unit-cube ``points`` through :class:`InverseCDF`.
+
+    Parameters
+    ----------
+    model
+        NumPyro model; see :class:`InverseCDF` for its contracts.
+    points
+        Shape ``(N, D)``.
+
+    Returns
+    -------
+    dict
+        One ``(N,)`` column per sample and deterministic site.
+    """
+    num_samples = jnp.shape(points)[0]
     # Transform sites before the plate expands their distributions: NumPyro's
     # ExpandedDistribution does not implement icdf.
     with handlers.block(), numpyro.plate("batch", num_samples):
         trace = handlers.trace(InverseCDF(model, points=points)).get_trace()
     outputs, _ = _outputs_and_logprob(trace, num_samples, ())
     return outputs
-
-
-def sample_model(
-    model: Callable[[], None],
-    key: jax.Array,
-    num_samples: int,
-    *,
-    sampling: Sampling = "random",
-) -> dict[str, jax.Array]:
-    """Draw ``num_samples`` of ``model``, one ``(num_samples,)`` column per site.
-
-    ``"sobol"`` draws on a scrambled Sobol net (:func:`sample_sources_qmc`)
-    and needs a power-of-two ``num_samples``.
-
-    Parameters
-    ----------
-    model
-        No-argument NumPyro model declaring the sample sites.
-    key
-        JAX random key.
-    num_samples
-        Number of samples.
-    sampling
-        ``"random"`` or ``"sobol"``.
-    """
-    if sampling == "sobol":
-        return sample_sources_qmc(model, key, num_samples=num_samples)
-    samples, _ = sample_and_logprob(
-        model, key, num_samples=num_samples, density_sites=()
-    )
-    return samples

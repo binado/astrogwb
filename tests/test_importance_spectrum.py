@@ -38,9 +38,9 @@ from astrogwb.background.importance.spectrum import (
 from astrogwb.constants import SECONDS_PER_YEAR
 from astrogwb.cosmology import log_gw_em_ratio, luminosity_distance
 from astrogwb.distributions.mass import MaxOfTwoUniformsDistribution
+from astrogwb.populations._handlers import Sampling, sample_and_logprob
 from astrogwb.rates import differential_merger_rate, madau_dickinson_rate
 from astrogwb.utils import gauss_legendre_nodes_weights
-from astrogwb.utils.numpyro import Sampling, sample_and_logprob
 from astrogwb.waveform import WaveformConfig, inclination_factor, waveform_generator
 
 #: Relative second moment <P^2>/<P>^2 for unit-mean inclination response draws.
