@@ -26,6 +26,7 @@ from jax.tree_util import Partial
 from jax.typing import ArrayLike
 from tolerances import assert_close
 
+from astrogwb.background import BackgroundPrediction
 from astrogwb.background.importance.model import CatalogModel, _interpolation_weights
 from astrogwb.background.importance.spectrum import (
     INCLINATION_MEAN,
@@ -45,7 +46,6 @@ from astrogwb.inference import (
     DenseGaussianLikelihood,
     DiagonalGaussianLikelihood,
     GaussianLikelihood,
-    SpectralDensityPrediction,
     grid_log_likelihood,
     grid_log_prior,
 )
@@ -258,7 +258,7 @@ def test_log_likelihood_is_the_multivariate_normal_with_the_catalog_covariance(
     network: _Network,
     observed: jax.Array,
 ) -> None:
-    moment = likelihood.model(OFF_FIDUCIAL, shot_noise=True).intensity_second_moment
+    moment = likelihood.model(OFF_FIDUCIAL, second_moment=True).intensity_second_moment
     assert moment is not None
     seconds = OBSERVATION_TIME * SECONDS_PER_YEAR
     covariance = moment[network.bins][
@@ -756,9 +756,9 @@ GRIDS = {"H0": jnp.array([60.0, 67.66, 75.0]), "Omega_m": jnp.array([0.28, 0.32]
 
 
 def _delegate(
-    model: CatalogModel, params: Mapping[str, ArrayLike], *, shot_noise: bool
-) -> SpectralDensityPrediction:
-    return model(params, shot_noise=shot_noise)
+    model: CatalogModel, params: Mapping[str, ArrayLike], *, second_moment: bool
+) -> BackgroundPrediction:
+    return model(params, second_moment=second_moment)
 
 
 def test_grid_log_likelihood_matches_the_pointwise_log_likelihood(
@@ -957,7 +957,7 @@ def test_covariance_count_term_is_the_template_over_the_expected_count(
     r"""The count term is rank one along the mean, scaled by :math:`1/(\mathcal R T)`."""
     count = likelihood.covariance_components(OFF_FIDUCIAL)["count"]
     mean = likelihood.mean(OFF_FIDUCIAL)
-    rate = likelihood.model(OFF_FIDUCIAL, shot_noise=False).merger_rate
+    rate = likelihood.model(OFF_FIDUCIAL, second_moment=False).total_merger_rate
     assert rate is not None
     expected_count = float(rate) * OBSERVATION_TIME * SECONDS_PER_YEAR
 

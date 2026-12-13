@@ -3,6 +3,16 @@ Background spectra and sensitivity
 
 .. currentmodule:: astrogwb
 
+Prediction protocol
+-------------------
+
+.. autosummary::
+   :toctree: generated/
+   :nosignatures:
+
+   ~background.BackgroundModel
+   ~background.BackgroundPrediction
+
 Analytic spectra
 ----------------
 

@@ -129,7 +129,7 @@ def reference_setup() -> ReferenceSetup:
             "gamma": 1.42,
             "kappa": 4.62,
             "z_peak": 1.84,
-            "local_merger_rate": 770.0,
+            "R0": 770.0,
             "minimum_mass": 1.0,
             "mass_width": 1.5,
         },
@@ -534,8 +534,8 @@ def test_explicit_bns_weights_at_proposal_and_shifted_support(
         cumulants(cached, fiducials, projectors),
     )
     np.testing.assert_array_equal(
-        predict(explicit, narrow).extras["total_merger_rate"],
-        predict(explicit, fiducials).extras["total_merger_rate"],
+        predict(explicit, narrow).total_merger_rate,
+        predict(explicit, fiducials).total_merger_rate,
     )
 
 
@@ -588,10 +588,8 @@ def test_phinney_kernel_times_the_distance_ratio_squared_is_the_rate_density(
     )
 
 
-@pytest.mark.parametrize(
-    ("parameter", "exponent"), [("H0", -1.0), ("local_merger_rate", 1.0)]
-)
-def test_spectrum_scales_as_a_power_of_h0_and_the_local_merger_rate(
+@pytest.mark.parametrize(("parameter", "exponent"), [("H0", -1.0), ("R0", 1.0)])
+def test_spectrum_scales_as_a_power_of_h0_and_the_R0(
     parameter: str, exponent: float
 ) -> None:
     """``S ~ 1/H0`` and ``S ~ R0``: the exponents the cosmology and kernel imply."""
